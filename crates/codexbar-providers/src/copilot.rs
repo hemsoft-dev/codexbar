@@ -53,6 +53,8 @@ pub const NO_SEAT_NOTE: &str = "No Copilot seat on this account.";
 /// on #351).
 pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> {
     let mut rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
+    // Built once for the whole note, however many sentences it has (SFL round 3 on #360).
+    let names = Names::new(orgs);
     while !rest.is_empty() {
         let sentence = match rest.strip_prefix("It shows ") {
             Some(shown) => shown.split_once("'s AI credits."),
@@ -61,21 +63,12 @@ pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> 
         let Some((list, after)) = sentence else {
             return Some(false);
         };
-        if !names_only(list, orgs) {
+        if !joined_from(list.as_bytes(), &names) {
             return Some(false);
         }
         rest = after.trim_start();
     }
     Some(true)
-}
-
-/// Whether `list` is one or more of `orgs` joined by " and ", in any capitalization: Copilot groups an organization's
-/// billing that way, so a record that only recapitalizes it still bills the same one (#353). The note is read once
-/// from each place a name can start, at most as far as the longest name, so one naming an organization many times,
-/// from duplicate records, or names that themselves hold " and ", take time linear in its length (#353) and the
-/// names' (#358).
-fn names_only(list: &str, orgs: &[String]) -> bool {
-    joined_from(list.as_bytes(), &Names::new(orgs))
 }
 
 /// The longest configured name a seatless note is checked against, in bytes: far beyond the 39 characters GitHub
@@ -114,8 +107,11 @@ impl Names {
     }
 }
 
-/// Whether `list` is one or more of `names` joined by " and ", ignoring ASCII case: `starts` marks where a name can
-/// begin, each read once through the trie, and the read stops once no later start is marked (SFL round 2 on #360).
+/// Whether `list` is one or more of `names` joined by " and ", in any capitalization: Copilot groups an organization's
+/// billing that way, so a record that only recapitalizes it still bills the same one (#353). `starts` marks where a
+/// name can begin, each read once through the trie, at most as far as the longest name, and the read stops once no
+/// later start is marked (SFL round 2 on #360). So a list naming an organization many times, from duplicate records,
+/// or names that themselves hold " and ", take time linear in its length (#353) and the names' (#358).
 fn joined_from(list: &[u8], names: &Names) -> bool {
     const AND: &[u8] = b" and ";
     let mut starts = vec![false; list.len() + 1];
@@ -1579,6 +1575,29 @@ mod tests {
             answer.recv_timeout(StdDuration::from_secs(3)),
             Ok((Some(true), Some(false))),
             "aaa is configured and b isn't, and saying so takes no time"
+        );
+    }
+
+    // SFL round 3 on #360: a note of many sentences, with many configured names, sets the names up once, not once a
+    // sentence.
+    #[test]
+    fn a_note_of_many_sentences_sets_its_names_up_once() {
+        let mut orgs: Vec<String> = (0..1_000).map(|i| format!("org-{i:04}-{}", "x".repeat(190))).collect();
+        orgs.push("acme".to_owned());
+        let sentences = "It shows acme's AI credits. ".repeat(2_000);
+        let note = format!("No Copilot seat on this account. {sentences}");
+        let unread = format!("{note}globex's AI credits couldn't be read with it.");
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send((
+                seatless_note_names_only(note.trim_end(), &orgs),
+                seatless_note_names_only(&unread, &orgs),
+            ));
+        });
+        assert_eq!(
+            answer.recv_timeout(StdDuration::from_secs(10)),
+            Ok((Some(true), Some(false))),
+            "every sentence names acme, globex isn't configured, and saying so takes no time"
         );
     }
 
