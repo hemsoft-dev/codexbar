@@ -224,10 +224,12 @@ mod terminal {
         script.extend_from_slice(b"; }\nstopped() { /bin/sh -c '");
         script.extend_from_slice(SETTLE);
         settle_args(&mut script, b"\"$waiter\"");
+        script.extend_from_slice(b"; }\nreturned() { true 2>/dev/null > ");
+        script.extend(file("cli.ended"));
         script.extend_from_slice(b"; }\nwatchdog=\n");
         script.extend_from_slice(CALM);
         script.extend_from_slice(
-            b"trap 'calm; settle -; publish 129; end; exit 129' HUP\ntrap 'calm; settle +; publish 130; end; exit 130' INT TERM\n\
+            b"trap 'returned; calm; settle -; publish 129; end; exit 129' HUP\ntrap 'returned; calm; settle +; publish 130; end; exit 130' INT TERM\n\
               /bin/sh -c '",
         );
         script.extend_from_slice(WAIT_FOR_WAITER);
@@ -254,6 +256,14 @@ mod terminal {
             script.extend(quote(dir.as_os_str()));
             script.extend_from_slice(b" || exit 1\n");
         }
+        // The CLI writes its own process id before it starts (`cli`), so the watchdog can stop it without looking for
+        // it (#359); `exec` keeps the id. The script marks the CLI's end (`cli.ended`) as soon as it returns, with a
+        // built-in, so that id is never signalled once another process may hold it.
+        script.extend_from_slice(
+            b"/bin/sh -c '{ echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; } 2>/dev/null; shift; exec \"$@\"' sh ",
+        );
+        script.extend(file("cli"));
+        script.push(b' ');
         script.extend(quote(command.get_program()));
         for arg in command.get_args() {
             script.push(b' ');
@@ -262,7 +272,7 @@ mod terminal {
         // A CLI the watchdog stopped is published once the watchdog has seen what it started end; one that ended as
         // its waiter went, once the script has. One that ended as the sign-in was cancelled is settled once it is
         // published.
-        script.extend_from_slice(b"\ncode=$?\nif [ -f ");
+        script.extend_from_slice(b"\ncode=$?\nreturned\nif [ -f ");
         script.extend(file("stopping"));
         script.extend_from_slice(
             b" ]; then wait \"$watchdog\"; else calm; kill -0 \"$waiter\" 2>/dev/null || stopped; fi\npublish \"$code\"\n[ -f ",
@@ -367,16 +377,17 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// own argument) is its parent (`WAIT_FOR_WAITER`, SFL round 2 on #352).
     ///
     /// A helper process renews the mark every half second, so `close_console` waits while one look at what runs is slow
-    /// (#354). Once the CLI is killed (`mark.killed`) it renews it only for 10 s after the last look ended (`mark.look`):
-    /// a `pgrep`, `ps` or `cat` that never answers then no longer keeps the sign-in busy, waiting only on what the CLI
-    /// started (#359). Before that a stalled look keeps it busy as long as it stalls: the CLI may still run, and a retry
-    /// would sign in beside it on the same profile (SFL round 1 on #361). The kill counts only when the `pgrep` that
-    /// found what to kill answered (exit 0 or 1), and is tried again with each later look until it does (SFL round 2 on
-    /// #361). Return ends the wait at any time, stalled or not: the process reading it starts with the settle, and a
-    /// look stalled for 5 s makes the helper say so in the terminal (`mark.told`, once, also for the note below). The
-    /// helper stops renewing the mark once Return was pressed (`mark.done`), so `close_console` stops waiting even while
-    /// a look is stuck. It stops once the settle is no longer its parent, isn't waited for, and neither are the processes
-    /// it starts.
+    /// (#354). It also stops the CLI by the id the CLI wrote as it started (`direct`, `cli`), whatever the looks are
+    /// doing: the terminate signal 5 s into the stop and the kill 8 s in, so a `pgrep` that never answers can't keep the
+    /// CLI running (SFL rounds 1 to 3 on #361). The id is signalled only until the script marks the CLI's end
+    /// (`cli.ended`): until then the script is still waiting for the CLI, so the id is still the CLI's. Once the CLI is
+    /// killed (`mark.killed`) the helper renews the mark only for 10 s after the last look ended (`mark.look`), so a look
+    /// that never answers no longer keeps the sign-in busy, waiting only on what the CLI started (#359). The kill counts
+    /// when the CLI's own id was signalled or had already ended, or when the `pgrep` that found what to kill answered
+    /// (exit 0 or 1), and is tried again with each later look until it does (SFL round 2 on #361). Return, which ends
+    /// the wait, is read only once the CLI is killed, as before #359, so it never takes input the CLI would read (SFL
+    /// round 3 on #361); the helper then stops renewing the mark (`mark.done`). It stops once the settle is no longer its
+    /// parent, isn't waited for, and neither are the processes it starts.
     const SETTLE: &[u8] = b"script=$1
 mine() { [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$script\" ]; }
 mine || exit 0
@@ -430,7 +441,19 @@ signal() {
   for child in $kids; do [ \"$child\" = \"$$\" ] || kill \"-$1\" \"$child\" 2>/dev/null; done
   [ \"$found\" -le 1 ]
 }
-kill_cli() { [ -f \"$mark.killed\" ] || { signal KILL \"$script\" && touch \"$mark.killed\" 2>/dev/null; }; }
+direct() {
+  cli=
+  read -r cli 2>/dev/null < \"${mark%/*}/cli\"
+  [ ! -f \"${mark%/*}/cli.ended\" ] || return 0
+  [ -n \"$cli\" ] && kill \"-$1\" \"$cli\" 2>/dev/null
+}
+kill_cli() {
+  [ ! -f \"$mark.killed\" ] || return 0
+  direct KILL
+  by_id=$?
+  signal KILL \"$script\"
+  [ \"$?\" != 0 ] && [ \"$by_id\" != 0 ] || touch \"$mark.killed\" 2>/dev/null
+}
 child() { [ \"$(ps -o ppid= -p \"$1\" 2>/dev/null | tr -d \" \")\" = \"$$\" ]; }
 reader=
 beat=
@@ -448,24 +471,19 @@ list() { listed=$(tree \"$script\"); }
 keep() { echo \"$seen\" > \"$mark.seen.$$\" 2>/dev/null && mv -f \"$mark.seen.$$\" \"$mark.seen\" 2>/dev/null; }
 quit() { note; keep; for helper in $reader $beat; do child \"$helper\" && kill -KILL \"$helper\" 2>/dev/null; done; exit 0; }
 trap quit TERM
-if true 2>/dev/null < /dev/tty; then
-  ( while true 2>/dev/null < /dev/tty; do read -r line < /dev/tty && touch \"$3.done\" 2>/dev/null && break; done ) &
-  reader=$!
-fi
 ( me=$(exec /bin/sh -c \"echo \\$PPID\")
+  beats=0
   idle=0
-  stalled=0
   while [ \"$(ps -o ppid= -p \"$me\" 2>/dev/null | tr -d \" \")\" = \"$$\" ] && [ ! -f \"$mark.done\" ]; do
-    if [ -f \"$mark.look\" ]; then rm -f \"$mark.look\"; idle=0; stalled=0; else stalled=$((stalled + 1)); [ ! -f \"$mark.killed\" ] || idle=$((idle + 1)); fi
+    beats=$((beats + 1))
+    [ \"$beats\" != 10 ] || direct TERM
+    [ \"$beats\" != 16 ] || ! direct KILL || touch \"$mark.killed\" 2>/dev/null
+    if [ -f \"$mark.look\" ]; then rm -f \"$mark.look\"; idle=0; elif [ -f \"$mark.killed\" ]; then idle=$((idle + 1)); fi
     [ \"$idle\" -ge 20 ] || touch \"$mark\" 2>/dev/null
-    if [ \"$stalled\" = 10 ] && [ -n \"$reader\" ] && [ ! -f \"$mark.told\" ]; then
-      touch \"$mark.told\" 2>/dev/null
-      echo \"CodexBar stopped this sign-in and is waiting for it to stop. Press Return to stop waiting.\" 2>/dev/null > /dev/tty
-    fi
     sleep 0.5
   done ) &
 beat=$!
-skip=\" $1 $$ $beat $reader \"
+skip=\" $1 $$ $beat \"
 sid=
 group=
 if [ -d /proc/self ]; then
@@ -520,9 +538,11 @@ while [ -d \"${3%/*}\" ] && [ ! -f \"$3.done\" ] && { [ -z \"$4\" ] || kill -0 \
   settled && break
   if [ \"$quiet\" = 0 ] && [ -z \"$told\" ]; then
     told=1
-    if [ -n \"$reader\" ] && [ ! -f \"$3.told\" ]; then
-      touch \"$3.told\" 2>/dev/null
+    if true 2>/dev/null < /dev/tty; then
       echo \"CodexBar stopped this sign-in and is waiting for what it started to end. Press Return to stop waiting.\" > /dev/tty
+      ( while true 2>/dev/null < /dev/tty; do read -r line < /dev/tty && touch \"$3.done\" 2>/dev/null && break; done ) &
+      reader=$!
+      skip=\"$skip$reader \"
     fi
   fi
   sleep 0.5
@@ -1288,7 +1308,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         assert!(ended, "the wait lasted until the script ended");
     }
 
-    /// How a stopped sign-in's script went with a `pgrep` that stalls (`stop_with_stalled_look`).
+    /// How a stopped sign-in's script went with a fake `pgrep` (`stop_with_stalled_look`).
     struct Stalled {
         /// How long the wait for the stop lasted.
         waited: Duration,
@@ -1296,18 +1316,14 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         ended: bool,
         /// When, after the script started, a `pgrep` was seen to stall, if one did.
         stalled: Option<Duration>,
+        /// Whether the CLI still ran as the wait ended.
+        cli_running: bool,
     }
 
     /// Runs a stopped sign-in's script over `cli`, its waiter already gone, with a fake `pgrep` that first runs
     /// `before` (shell lines, which may end it) and then stalls for `stalls` seconds the first time `stall` holds (a
-    /// shell condition, given `$KILLED`, the mark of a killed CLI). With `answer`, Return is taken as pressed that long
-    /// after the script starts (`stopping.done`, which the terminal's reader writes).
-    fn stop_with_stalled_look(
-        name: &str,
-        cli: &[&str],
-        (before, stall, stalls): (&str, &str, u64),
-        answer: Option<Duration>,
-    ) -> Stalled {
+    /// shell condition, given `$KILLED`, the mark of a killed CLI).
+    fn stop_with_stalled_look(name: &str, cli: &[&str], (before, stall, stalls): (&str, &str, u64)) -> Stalled {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = folder(name);
         let tools = folder(&format!("{name}-tools"));
@@ -1336,21 +1352,16 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         // The stalled `pgrep`'s id and start, read as soon as it stalls, so the cleanup ends only that process (SFL
         // round 1 on #361), and when that was.
         let marker = tools.join("pgrep.stalled");
+        let waiting = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let watching = waiting.clone();
         let watcher = std::thread::spawn(move || {
-            while !marker.exists() && started.elapsed() < Duration::from_secs(90) {
+            while !marker.exists() && watching.load(std::sync::atomic::Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let seen = started.elapsed();
             let id = std::fs::read_to_string(&marker).unwrap_or_default().trim().to_owned();
             let start = start_of(&id);
             (id, start, seen)
-        });
-        let done = dir.join("stopping.done");
-        let answering = answer.map(|after| {
-            std::thread::spawn(move || {
-                std::thread::sleep(after);
-                let _ = std::fs::write(done, "");
-            })
         });
         let mut shell = run_script(&path)
             .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
@@ -1359,21 +1370,25 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             .unwrap();
         super::terminal::await_status(&dir, Duration::from_secs(2));
         let waited = started.elapsed();
+        waiting.store(false, std::sync::atomic::Ordering::SeqCst);
         let ended = dir.join("ended").exists();
+        let cli_id = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_running = !cli_id.is_empty() && runs(&cli_id);
         let (stalled, stalled_start, seen) = watcher.join().unwrap();
         if !stalled.is_empty() && !stalled_start.is_empty() && runs(&stalled) && start_of(&stalled) == stalled_start {
             let _ = Command::new("kill").args(["-KILL", &stalled]).status();
         }
         shell.wait().unwrap();
-        if let Some(answering) = answering {
-            answering.join().unwrap();
-        }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&tools);
         Stalled {
             waited,
             ended,
             stalled: (!stalled.is_empty()).then_some(seen),
+            cli_running,
         }
     }
 
@@ -1386,9 +1401,10 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
     // and the 5 s the mark counts for, not less (SFL round 2 on #361).
     #[test]
     fn a_look_that_never_answers_once_the_cli_is_killed_holds_a_stop_only_for_a_while() {
-        let stop = stop_with_stalled_look("stalled-look", STUBBORN, ("", "[ -f \"$KILLED\" ]", 120), None);
+        let stop = stop_with_stalled_look("stalled-look", STUBBORN, ("", "[ -f \"$KILLED\" ]", 120));
         let stalled = stop.stalled.expect("a look after the kill stalled");
         assert!(!stop.ended, "the wait ended while the watchdog was still stuck");
+        assert!(!stop.cli_running, "the CLI was killed");
         assert!(
             stalled + Duration::from_secs(12) <= stop.waited && stop.waited < Duration::from_secs(40),
             "the stalled look held the stop for 15 s or so: stalled at {stalled:?}, released at {:?}",
@@ -1396,60 +1412,33 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         );
     }
 
-    // SFL round 1 on #361: before the CLI is killed a stalled look keeps the sign-in busy as long as it stalls, here the
-    // first `pgrep`, before the terminate signal, for 20 s: the CLI still runs, and a retry would sign in beside it.
+    // SFL rounds 1 to 3 on #361: a look that stalls before the CLI is killed, here the first `pgrep`, before the
+    // terminate signal, for 60 s, doesn't keep the CLI running: the heartbeat stops it by its own id, terminate signal
+    // and then kill, and the wait then ends as after any kill, while the look is still stuck.
     #[test]
-    fn a_look_that_stalls_before_the_cli_is_killed_holds_the_stop_until_it_answers() {
-        let stop = stop_with_stalled_look("stalled-first-look", &["sleep", "60"], ("", "true", 20), None);
+    fn a_look_that_stalls_before_the_cli_is_killed_still_stops_the_cli() {
+        let stop = stop_with_stalled_look("stalled-first-look", STUBBORN, ("", "true", 60));
         assert!(stop.stalled.is_some(), "the first look stalled");
-        assert!(stop.ended, "the wait lasted until the script ended: {:?}", stop.waited);
-        assert!(
-            stop.waited >= Duration::from_secs(20),
-            "it outlasted the stall: {:?}",
-            stop.waited
-        );
-    }
-
-    // SFL round 2 on #361: Return ends the wait even while a look before the kill is stalled, here 3 s into a 60 s stall
-    // of the first `pgrep`: the mark is no longer renewed, so the wait ends 5 s or so later while the script is stuck.
-    #[test]
-    fn return_ends_the_wait_while_a_look_is_stalled() {
-        let stop = stop_with_stalled_look(
-            "stalled-answered",
-            &["sleep", "90"],
-            ("", "true", 60),
-            Some(Duration::from_secs(3)),
-        );
-        assert!(stop.stalled.is_some(), "the first look stalled");
+        assert!(!stop.cli_running, "the CLI was stopped by its own id");
         assert!(!stop.ended, "the wait ended while the watchdog was still stuck");
         assert!(
-            stop.waited < Duration::from_secs(20),
-            "Return ended the wait: {:?}",
+            stop.waited < Duration::from_secs(40),
+            "it ended after the kill: {:?}",
             stop.waited
         );
     }
 
-    // SFL round 2 on #361: a kill pass whose `pgrep` fails killed nothing, so it doesn't count as the kill. Here every
-    // `pgrep` until the kill pass fails (the first look, the terminate signal, the 30 looks of the 3 s it gets, and the
-    // kill pass: 33 calls), and the next one stalls for 20 s. The CLI, which ignores the terminate signal, still runs,
-    // so the stall keeps the sign-in busy; once it answers, the kill is tried again and the stop ends.
+    // SFL round 2 on #361: with every `pgrep` failing, the watchdog still stops the CLI, by the id it wrote, and the
+    // stop ends once nothing runs; a kill pass whose `pgrep` failed alone killed nothing, and the CLI, which ignores
+    // the terminate signal, would have run until it ended on its own (SFL round 3 on #361).
     #[test]
-    fn a_kill_pass_that_couldn_t_look_isn_t_taken_as_the_kill() {
-        let stop = stop_with_stalled_look(
-            "failed-kill",
-            STUBBORN,
-            (
-                "n=$(( $(cat \"$0.count\" 2>/dev/null || echo 0) + 1 )); echo \"$n\" > \"$0.count\"; [ \"$n\" -gt 33 ] || exit 3",
-                "[ \"$n\" = 34 ]",
-                20,
-            ),
-            None,
-        );
-        assert!(stop.stalled.is_some(), "the look after the failed kill pass stalled");
-        assert!(stop.ended, "the wait lasted until the script ended: {:?}", stop.waited);
+    fn a_cli_is_stopped_by_its_own_id_when_pgrep_fails() {
+        let stop = stop_with_stalled_look("failed-pgrep", STUBBORN, ("exit 3", "false", 0));
+        assert!(stop.ended, "the stop ended: {:?}", stop.waited);
+        assert!(!stop.cli_running, "the CLI was killed");
         assert!(
-            stop.waited >= Duration::from_secs(20),
-            "it outlasted the stall: {:?}",
+            stop.waited < Duration::from_secs(15),
+            "the CLI was killed well before it would end: {:?}",
             stop.waited
         );
     }
