@@ -2218,9 +2218,8 @@ impl Dashboard {
         if !matches!(self.source, DataSource::Live { .. }) || self.saved_snapshots.as_ref() == Some(&document) {
             return;
         }
-        let dir = SettingsHub::global(cx).dir();
-        let written =
-            codexbar_store::snapshots::save_copilot_snapshots(dir, &saving.accounts, &saving.discovered, &saving.kept);
+        // The document compared is the one written, built once (#362).
+        let written = codexbar_store::snapshots::save_document(SettingsHub::global(cx).dir(), &document);
         self.snapshot_writes += 1;
         // A failed write is tried again with the next save.
         self.saved_snapshots = written.ok().map(|()| document);
