@@ -1280,6 +1280,19 @@ fn open_live_factory(
     store: impl CredentialStore + 'static,
 ) -> Entity<Dashboard> {
     use codexbar_store::HistoryStore;
+    let history = HistoryStore::in_memory(chrono::Duration::days(30));
+    open_live_history(cx, settings, factory, store, history)
+}
+
+/// `open_live_factory` over a chosen usage history, read as the dashboard opens.
+fn open_live_history(
+    cx: &mut TestAppContext,
+    settings: &TempSettings,
+    factory: crate::dashboard::ProviderFactory,
+    store: impl CredentialStore + 'static,
+    history: codexbar_store::HistoryStore,
+) -> Entity<Dashboard> {
+    let history = Arc::new(Mutex::new(history));
     cx.update(|cx| {
         gpui_kit::init(cx);
         // Dialogs slide in over real time; a slow machine would click a button mid-slide and miss it.
@@ -1319,7 +1332,7 @@ fn open_live_factory(
     let mut dashboard = None;
     cx.open_window(size(px(1440.), px(960.)), |window, cx| {
         let source = DataSource::Live {
-            history: Arc::new(Mutex::new(HistoryStore::in_memory(chrono::Duration::days(30)))),
+            history,
             providers: factory,
         };
         let view = cx.new(|cx| Dashboard::new(source, window, cx));
@@ -3565,6 +3578,51 @@ fn a_refresh_request_before_the_first_fetch_doesn_t_rewrite_the_restored_snapsho
     assert!(
         dashboard.read_with(cx, |dashboard, _| dashboard.snapshot_writes()) >= 1,
         "the fetch's usage is written"
+    );
+}
+
+// #358: history adds a trend to a restored row, which isn't saved, so snapshots restored just as saved still aren't
+// written again before the first fetch.
+#[gpui_kit::test]
+fn restored_snapshots_history_adds_a_trend_to_aren_t_rewritten_before_the_first_fetch(cx: &mut TestAppContext) {
+    use codexbar_store::summary::Point;
+    let settings = TempSettings::new("lifecycle-restore-enriched", "{}");
+    let now = chrono::Utc::now();
+    let weekly = Metric::Window {
+        label: "Weekly".into(),
+        used: 0.4,
+        resets_at: fake_resets_at(),
+        pace: None,
+        length: None,
+    };
+    let key = weekly.key();
+    let saved = AccountSnapshot::new(AccountId::new("claude-1"), Provider::Claude, vec![weekly], now);
+    codexbar_store::snapshots::save_copilot_snapshots(&settings.0, &[saved], &[], &[]).unwrap();
+    let mut history = codexbar_store::HistoryStore::in_memory(chrono::Duration::days(30));
+    history.insert_points(
+        "claude-1",
+        &key,
+        &[
+            Point::new(now - chrono::Duration::days(2), 0.2),
+            Point::new(now - chrono::Duration::days(1), 0.3),
+        ],
+    );
+    let claude: Arc<dyn UsageProvider> = FakeProvider::new(Provider::Claude, "claude-1", Some(0.4));
+    let factory: crate::dashboard::ProviderFactory = Arc::new(move |_: &SettingsHub| vec![claude.clone()]);
+    let dashboard = open_live_history(cx, &settings, factory, MemoryCredentialStore::default(), history);
+    assert_eq!(state(cx, &dashboard, "claude-1"), AccountState::Restored);
+    let trend = cx.update(|cx| {
+        dashboard
+            .read(cx)
+            .account("claude-1")
+            .map(|account| account.trend().len())
+    });
+    assert!(trend.is_some_and(|len| len >= 2), "history adds a trend: {trend:?}");
+    cx.update(SettingsHub::request_refresh);
+    assert_eq!(
+        dashboard.read_with(cx, |dashboard, _| dashboard.snapshot_writes()),
+        0,
+        "the trend isn't saved, so there is nothing new to write"
     );
 }
 

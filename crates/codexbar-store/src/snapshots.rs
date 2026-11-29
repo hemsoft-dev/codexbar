@@ -99,17 +99,19 @@ pub fn save_copilot_snapshots(
     save(dir, accounts, Some((discovered, kept)))
 }
 
-fn save(dir: &Path, accounts: &[AccountSnapshot], copilot: Option<(&[String], &[String])>) -> io::Result<()> {
-    let existing = std::fs::read_to_string(dir.join(SNAPSHOTS_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|doc| doc.get("version").and_then(Value::as_u64));
-    if existing.is_some_and(|version| version > VERSION) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "snapshots.json is from a newer CodexBar and was not changed",
-        ));
-    }
+/// What `save_copilot_snapshots` writes for these: only what is saved, so two sets of snapshots that differ only in
+/// what history adds to them (a trend or curve) give the same document (#358).
+pub fn copilot_document(accounts: &[AccountSnapshot], discovered: &[String], kept: &[String]) -> Value {
+    document(accounts, Some((discovered, kept)))
+}
+
+/// The document `dir`'s snapshots file holds, or `None` when there is none or it can't be read.
+pub fn saved_document(dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(dir.join(SNAPSHOTS_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn document(accounts: &[AccountSnapshot], copilot: Option<(&[String], &[String])>) -> Value {
     let mut doc = json!({
         "version": VERSION,
         "accounts": accounts.iter().map(account_to_json).collect::<Vec<_>>(),
@@ -118,6 +120,18 @@ fn save(dir: &Path, accounts: &[AccountSnapshot], copilot: Option<(&[String], &[
         doc[DISCOVERED] = json!(discovered);
         doc[KEPT] = json!(kept);
     }
+    doc
+}
+
+fn save(dir: &Path, accounts: &[AccountSnapshot], copilot: Option<(&[String], &[String])>) -> io::Result<()> {
+    let existing = saved_document(dir).and_then(|doc| doc.get("version").and_then(Value::as_u64));
+    if existing.is_some_and(|version| version > VERSION) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "snapshots.json is from a newer CodexBar and was not changed",
+        ));
+    }
+    let doc = document(accounts, copilot);
     let text = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(SNAPSHOTS_FILE);
