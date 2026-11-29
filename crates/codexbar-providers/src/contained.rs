@@ -442,14 +442,14 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
 rows=$3.row
 asked() {
   said=
-  told=
+  answered=
   if { \"$@\" 2>/dev/null; echo \"= $?\"; } > \"$rows\" 2>/dev/null; then
     while read -r line; do
-      case \"$line\" in \"= \"*) told=${line#= } ;; *) said=\"$said $line\" ;; esac
+      case \"$line\" in \"= \"*) answered=${line#= } ;; *) said=\"$said $line\" ;; esac
     done 2>/dev/null < \"$rows\"
   else
     said=$(\"$@\" 2>/dev/null)
-    told=$?
+    answered=$?
   fi
 }
 mine() { asked ps -o ppid= -p $$; set -- $said; [ \"${1:-}\" = \"$script\" ]; }
@@ -503,7 +503,7 @@ signal() {
   mine || return 2
   asked pgrep -P \"$2\"
   kids=$said
-  found=${told:-2}
+  found=${answered:-2}
   spare=
   if [ \"$1\" = TERM ]; then
     [ \"$found\" -le 1 ] || return 1
@@ -517,7 +517,7 @@ read -r cli 2>/dev/null < \"${mark%/*}/cli\"
 known() { [ -n \"$cli\" ] || read -r cli 2>/dev/null < \"${mark%/*}/cli\"; [ -n \"$cli\" ]; }
 cli_runs() {
   asked ps -o ppid= -o stat= -p \"$cli\"
-  found=$told
+  found=$answered
   [ -n \"$found\" ] || return 2
   set -- $said
   if [ $# = 0 ]; then [ \"$found\" = 1 ] && ! kill -0 \"$cli\" 2>/dev/null && return 1; return 2; fi
@@ -2130,11 +2130,12 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
     // SFL round 5 on #365: with no lock to be had for the settle's tries (every `touch` of `mark.finishing` failing),
     // a try still runs beside the settle, not in it. Its check that the settle is still the script's hangs here, once
     // the terminate signal went out, and CodexBar is gone: the settle goes on, kills the CLI with another try and quits,
-    // stopping the stuck one with what it runs.
+    // stopping the stuck one with what it runs. Every lookup of the CLI by its id fails, so only the settle's sweep can
+    // kill it and the heartbeat can't end the stop first, however slow the machine.
     #[test]
     fn a_settle_without_a_lock_for_its_tries_is_held_by_none_of_them() {
         let lines = format!(
-            "case \"$*\" in \"-o ppid= -p \"*)\n{FROM_A_TRY}x=$(\"$R\" -o ppid= -p \"$last\" | tr -d \" \"); if [ \"$x\" = \"$g\" ] && [ -d \"${{KILLED%.killed}}.term\" ] && [ ! -f \"$0.hung\" ]; then echo $$ > \"$0.hung\"; exec sleep 60; fi ;; esac"
+            "case \"$*\" in *\"ppid= -o stat=\"*) exit 2 ;; \"-o ppid= -p \"*)\n{FROM_A_TRY}x=$(\"$R\" -o ppid= -p \"$last\" | tr -d \" \"); if [ \"$x\" = \"$g\" ] && [ -d \"${{KILLED%.killed}}.term\" ] && [ ! -f \"$0.hung\" ]; then echo $$ > \"$0.hung\"; exec sleep 60; fi ;; esac"
         );
         let fakes = [
             ("touch", "case \"$last\" in *.finishing) exit 1 ;; esac"),
@@ -2148,7 +2149,12 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         let stop = stop_with_stalled_look("lockless-tries", STUBBORN, look);
         assert!(stop.cli_started, "the CLI ran");
         assert!(!stop.cli_running, "the CLI was killed");
-        assert!(stop.ended, "the settle quit, held by no try: {:?}", stop.waited);
+        assert!(stop.ended, "the settle quit: {:?}", stop.waited);
+        assert!(
+            stop.waited < Duration::from_secs(30),
+            "held by no try, not by the stuck one's 60 s: {:?}",
+            stop.waited
+        );
         assert_eq!(
             stop.hung,
             Some(false),
@@ -2531,6 +2537,80 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         assert!(!hung.is_empty(), "the heartbeat's try got stuck in its lookup");
         assert!(!lookup_runs, "the stuck lookup was stopped with the settle");
         assert!(!locked, "no lock was left for the next settle");
+    }
+
+    // Codex on #365: once the CLI is killed and something it started still runs, the terminal says so and Return ends
+    // the wait. The lookups the stop makes meanwhile keep their answers to themselves, so they can't take the place of
+    // the note that it was said. A stand-in runs the settle as the trap does in a pseudoterminal (`script`), with a
+    // helper the CLI's kill leaves running.
+    #[test]
+    fn a_stop_waiting_on_what_the_cli_started_says_so_and_ends_on_return() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = folder("return-ends-wait");
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "( trap '' TERM; sh -c 'echo $$ > \"$DIR/helper\"; exec sleep 60'; : ) &\nperl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" ''\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut terminal = if cfg!(target_os = "macos") {
+            let mut command = Command::new("script");
+            command.args(["-q", "/dev/null", "sh"]).arg(&path);
+            command
+        } else {
+            let mut command = Command::new("script");
+            command.args(["-qfec", &format!("sh '{}'", path.display()), "/dev/null"]);
+            command
+        };
+        let mut shell = terminal
+            .env("DIR", &dir)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = shell.stdout.take().unwrap();
+        let (sender, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 256];
+            while let Ok(read) = output.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&chunk[..read]);
+                if String::from_utf8_lossy(&seen).contains("Press Return") {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        let prompted = said.recv_timeout(Duration::from_secs(30)).is_ok();
+        let mut input = shell.stdin.take().unwrap();
+        let _ = input.write_all(b"\n");
+        let _ = input.flush();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = dir.join("settled").exists();
+        for name in ["helper", "cli"] {
+            let id = std::fs::read_to_string(dir.join(name))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if !id.is_empty() && runs(&id) {
+                let _ = Command::new("kill").args(["-KILL", &id]).status();
+            }
+        }
+        drop(input);
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(prompted, "the terminal said the stop waits for what the CLI started");
+        assert!(ended, "Return ended the wait");
     }
 
     // SFL round 1 on #365: a folder given up is moved aside before anything in it is deleted, so a script the terminal
