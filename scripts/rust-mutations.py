@@ -119,7 +119,7 @@ def qualify(root, policy, output, tool):
     if not names or len(set(names)) != len(names) or {identity(m) for m in generated} != wanted:
         raise ValueError("Generated inventory does not cover the exact targets")
     (output / "selected.json").write_text(json.dumps(generated, indent=2))
-    command = args + ["--cargo-arg=--locked", "--cargo-arg=--lib", "--timeout", "60", "--build-timeout", "300", "--jobs", "1", "--output", str(output), "--caught", "--unviable"]
+    command = args + ["--cargo-arg=--locked", "--cargo-arg=--lib", "--timeout", "180", "--build-timeout", "300", "--jobs", "1", "--output", str(output), "--caught", "--unviable"]
     started = time.monotonic()
     with (output / "producer.log").open("w") as log:
         result = subprocess.run(command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)

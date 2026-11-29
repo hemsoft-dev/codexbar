@@ -21,7 +21,9 @@ python3 scripts/rust-mutations.py run --output artifacts/rust-mutations
 Use a fresh empty output directory for every invocation. The wrapper prints the
 exact producer command in `gate.json`, selects all generated mutants within the
 named functions, and runs the mutated package's library tests with `--locked`.
-It first requires the unmutated libraries to build and pass their tests.
+It first requires the unmutated libraries to build and pass their tests. Each test run, the
+unmutated one included, may take up to 180 s: the providers library tests include
+stopped-sign-in tests that wait out the watchdogs real timings, about 45 s for the longest (#359).
 
 Mutations run in scratch copies, with one worker and `CARGO_TARGET_DIR` removed
 from the producer environment. Each invocation owns its build artifacts. Sharing
