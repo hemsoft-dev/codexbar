@@ -1146,7 +1146,6 @@ dependencies = [
 name = "codexbar-providers"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "chrono",
  "codexbar-core",
  "form_urlencoded",

@@ -70,54 +70,81 @@ pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> 
 }
 
 /// Whether `list` is one or more of `orgs` joined by " and ", in any capitalization: Copilot groups an organization's
-/// billing that way, so a record that only recapitalizes it still bills the same one (#353). The note is read once, so
-/// one naming an organization many times, from duplicate records, or names that themselves hold " and ", take time
-/// linear in its length and the names' rather than growing with every repeat (#353) or with their product (#358).
+/// billing that way, so a record that only recapitalizes it still bills the same one (#353). The note is read once
+/// from each place a name can start, at most as far as the longest name, so one naming an organization many times,
+/// from duplicate records, or names that themselves hold " and ", take time linear in its length (#353) and the
+/// names' (#358).
 fn names_only(list: &str, orgs: &[String]) -> bool {
-    joined_from(list.as_bytes(), &distinct_names(orgs))
+    joined_from(list.as_bytes(), &Names::new(orgs))
 }
 
-/// The non-empty names in `orgs`, each once whatever its capitalization.
-fn distinct_names(orgs: &[String]) -> Vec<&[u8]> {
-    // Each name once by its lowercase form, in one pass however many records there are (SFL round 2 on #356).
-    let mut seen = std::collections::HashSet::new();
-    orgs.iter()
-        .filter(|org| !org.is_empty() && seen.insert(org.to_ascii_lowercase()))
-        .map(|org| org.as_bytes())
-        .collect()
+/// The longest configured name a seatless note is checked against, in bytes: far beyond the 39 characters GitHub
+/// allows an organization's name, so every real one is checked. Reading no further than this from each place a name
+/// can start keeps the check linear, whatever names are configured (SFL round 2 on #360). A note naming a longer one
+/// counts as naming an organization not billed, so its row is read again with the next fetch.
+const LONGEST_NAME: usize = 255;
+
+/// The non-empty configured names up to `LONGEST_NAME`, each once whatever its capitalization, as a trie of their
+/// lowercase bytes: built in one pass over them, with no name's matches copied into another's (SFL round 2 on #360).
+struct Names {
+    /// The node each node leads to on a lowercase byte; node 0 is the root.
+    next: std::collections::HashMap<(usize, u8), usize>,
+    /// Whether a name ends at each node.
+    ends: Vec<bool>,
+}
+
+impl Names {
+    fn new(orgs: &[String]) -> Self {
+        let mut names = Names {
+            next: std::collections::HashMap::new(),
+            ends: vec![false],
+        };
+        for org in orgs.iter().filter(|org| !org.is_empty() && org.len() <= LONGEST_NAME) {
+            let mut node = 0;
+            for byte in org.bytes() {
+                let fresh = names.ends.len();
+                node = *names.next.entry((node, byte.to_ascii_lowercase())).or_insert(fresh);
+                if node == fresh {
+                    names.ends.push(false);
+                }
+            }
+            names.ends[node] = true;
+        }
+        names
+    }
 }
 
 /// Whether `list` is one or more of `names` joined by " and ", ignoring ASCII case: `starts` marks where a name can
-/// begin. One Aho-Corasick pass finds every place a name occurs, in the order they end, so a name is taken only where
-/// one before it ended (#358). That is time linear in `list` and `names` plus the occurrences found; trying each name
-/// at every start instead compared up to every name's length there, their product. Names that hold " and " make this
-/// the word break problem, which no known algorithm solves in linear time.
-fn joined_from(list: &[u8], names: &[&[u8]]) -> bool {
-    // An NFA builds in time linear in the names. The DFA the builder picks for a few names fills every state's
-    // transitions, which for one long name that repeats itself took seconds. Names too many for the automaton's ids
-    // can't be checked, so the note isn't taken as naming only them.
-    aho_corasick::AhoCorasick::builder()
-        .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
-        .ascii_case_insensitive(true)
-        .build(names)
-        .is_ok_and(|matcher| joined_by(list, &matcher))
-}
-
-/// `joined_from` with the names' `matcher` built.
-fn joined_by(list: &[u8], matcher: &aho_corasick::AhoCorasick) -> bool {
+/// begin, each read once through the trie, and the read stops once no later start is marked (SFL round 2 on #360).
+fn joined_from(list: &[u8], names: &Names) -> bool {
     const AND: &[u8] = b" and ";
     let mut starts = vec![false; list.len() + 1];
     starts[0] = true;
-    for found in matcher.find_overlapping_iter(list) {
-        if !starts[found.start()] {
+    let mut furthest = 0;
+    for start in 0..list.len() {
+        if start > furthest {
+            return false;
+        }
+        if !starts[start] {
             continue;
         }
-        let end = found.end();
-        if end == list.len() {
-            return true;
-        }
-        if list[end..].starts_with(AND) {
-            starts[end + AND.len()] = true;
+        let mut node = 0;
+        for (end, byte) in list.iter().enumerate().skip(start) {
+            let Some(&child) = names.next.get(&(node, byte.to_ascii_lowercase())) else {
+                break;
+            };
+            node = child;
+            if !names.ends[node] {
+                continue;
+            }
+            let after = end + 1;
+            if after == list.len() {
+                return true;
+            }
+            if list[after..].starts_with(AND) {
+                starts[after + AND.len()] = true;
+                furthest = furthest.max(after + AND.len());
+            }
         }
     }
     false
@@ -1533,6 +1560,26 @@ mod tests {
         );
         assert_eq!(seatless_note_names_only(shown, &orgs(&["", "acme"])), Some(true));
         assert_eq!(seatless_note_names_only(shown, &orgs(&[""])), Some(false));
+    }
+
+    // SFL round 2 on #360: many configured names that each end a prefix of a long one cost nothing to set up, however
+    // long that one is, even for a short note.
+    #[test]
+    fn names_that_end_each_prefix_of_a_long_one_are_checked_at_once() {
+        let mut orgs: Vec<String> = (1..=2_000).map(|len| "a".repeat(len)).collect();
+        orgs.push("a".repeat(100_000));
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send((
+                seatless_note_names_only("No Copilot seat on this account. It shows aaa's AI credits.", &orgs),
+                seatless_note_names_only("No Copilot seat on this account. It shows a and b's AI credits.", &orgs),
+            ));
+        });
+        assert_eq!(
+            answer.recv_timeout(StdDuration::from_secs(3)),
+            Ok((Some(true), Some(false))),
+            "aaa is configured and b isn't, and saying so takes no time"
+        );
     }
 
     // #358: a long name that only begins like the note at every place a name can start costs one pass, not its length
