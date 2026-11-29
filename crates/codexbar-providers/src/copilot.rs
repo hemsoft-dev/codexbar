@@ -52,12 +52,17 @@ pub const NO_SEAT_NOTE: &str = "No Copilot seat on this account.";
 /// sentences, not removed wherever they occur, so an organization named "AI" or "credits" can't take them away (Codex
 /// on #351).
 pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> {
-    let mut rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
+    let rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
     // A note naming no one left out only names too long to check (#362): it holds while such a name is billed, and
     // not once that billing is gone (SFL round 1 on #364).
     if rest.is_empty() {
         return Some(orgs.iter().any(|org| org.len() > LONGEST_NAME));
     }
+    Some(sentences_name_only(rest, orgs))
+}
+
+/// Whether each of a seatless note's sentences after `NO_SEAT_NOTE` (`rest`) lists only `orgs`.
+fn sentences_name_only(mut rest: &str, orgs: &[String]) -> bool {
     // Built once for the whole note, however many sentences it has (SFL round 3 on #360).
     let names = Names::new(orgs);
     while !rest.is_empty() {
@@ -66,14 +71,14 @@ pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> 
             None => rest.split_once("'s AI credits couldn't be read with it."),
         };
         let Some((list, after)) = sentence else {
-            return Some(false);
+            return false;
         };
         if !joined_from(list.as_bytes(), &names) {
-            return Some(false);
+            return false;
         }
         rest = after.trim_start();
     }
-    Some(true)
+    true
 }
 
 /// The longest configured name a seatless note is checked against, in bytes: far beyond the 39 characters GitHub
