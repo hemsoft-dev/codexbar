@@ -376,7 +376,8 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// then waits for the status.
     ///
     /// The script's hang-up trap runs the same, without waiting for the waiter (`$2` is `-`), before it reports a closed
-    /// terminal: a process the CLI started that survives the hang-up is waited for as well, for the 3 s only. Its
+    /// terminal: a process the CLI started that survives the hang-up is waited for as well, for the 3 s only. A kill
+    /// that didn't go out then, as when the terminate signal went late, is tried for up to 10 s more (Codex on #365). Its
     /// interrupt trap (`$2` is `+`) waits as long as a stop does: the terminal is still open.
     ///
     /// It settles, and signals, only while the script (`$1`, kept as `script`: inside a function `$1` is the function's
@@ -603,7 +604,16 @@ while [ \"$tries\" -lt 30 ]; do
   tries=$((tries + 1))
 done
 kill_cli
-[ \"$2\" != - ] || quit
+if [ \"$2\" = - ]; then
+  hold=0
+  while [ ! -f \"$3.killed\" ] && [ \"$hold\" -lt 20 ]; do
+    touch \"$3\" 2>/dev/null
+    sleep 0.5
+    kill_cli
+    hold=$((hold + 1))
+  done
+  quit
+fi
 told=
 while [ -d \"${3%/*}\" ] && [ ! -f \"$3.done\" ] && { [ -z \"$4\" ] || kill -0 \"$4\" 2>/dev/null; }; do
   touch \"$3\" 2>/dev/null
@@ -747,6 +757,12 @@ else exit 127; fi"#
     #[cfg(test)]
     pub(super) fn watchdog() -> Vec<u8> {
         [WAIT_FOR_WAITER, SETTLE].concat()
+    }
+
+    /// The settle alone, as the script's traps run it, for the tests.
+    #[cfg(test)]
+    pub(super) fn settle() -> &'static [u8] {
+        SETTLE
     }
 
     /// `spawn`, with `launch` the shell code that starts the script (`$1`) without waiting for it.
@@ -1939,6 +1955,71 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             "the heartbeat killed the CLI while the settle was stuck: {:?}",
             stop.waited
         );
+    }
+
+    // Codex on #365: the hang-up trap's settle (`-`) kills the CLI however late the terminate signal went. Here `pgrep`
+    // fails and the first lookup of the CLI fails too, so the terminate signal goes out only after the 3 s, and the kill
+    // is due 3 s after that, past the one try the settle used to make before it quit. The trap runs once the script's
+    // foreground CLI has ended, so a stand-in runs the settle as the trap does, with a CLI of its own still running.
+    #[test]
+    fn a_hang_up_settle_kills_a_cli_whose_terminate_signal_went_late() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("hang-up-settle");
+        let tools = folder("hang-up-settle-tools");
+        let real = |tool: &str| {
+            [format!("/usr/bin/{tool}"), format!("/bin/{tool}")]
+                .into_iter()
+                .find(|path| Path::new(path).exists())
+                .expect("installed")
+        };
+        let fake = |tool: &str, body: String| {
+            let path = tools.join(tool);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        fake("pgrep", "#!/bin/sh\nexit 3\n".to_owned());
+        fake(
+            "ps",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.failed\" ] || {{ echo > \"$0.failed\"; exit 2; }} ;; esac\nexec {} \"$@\"\n",
+                real("ps")
+            ),
+        );
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ - \"$DIR/stopping\" ''\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("DIR", &dir)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let settled = dir.join("settled").exists();
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_start = start_of(&cli);
+        let cli_running = !cli.is_empty() && runs(&cli);
+        let termed = dir.join("stopping.termed").exists();
+        if cli_running && !cli_start.is_empty() {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(settled, "the settle ended");
+        assert!(termed, "the terminate signal went out");
+        assert!(!cli_running, "the settle killed the CLI before it quit");
     }
 
     // SFL round 1 on #365: a folder given up is moved aside before anything in it is deleted, so a script the terminal
