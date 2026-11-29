@@ -706,11 +706,17 @@ fn restored_reads(hub: &SettingsHub) -> CopilotReads {
 }
 
 /// What `Dashboard::save_snapshots` writes to `snapshots.json`.
-#[derive(PartialEq)]
 struct SavedSnapshots {
     accounts: Vec<AccountSnapshot>,
     discovered: Vec<String>,
     kept: Vec<String>,
+}
+
+impl SavedSnapshots {
+    /// The document saving these writes (#358).
+    fn document(&self) -> serde_json::Value {
+        codexbar_store::snapshots::copilot_document(&self.accounts, &self.discovered, &self.kept)
+    }
 }
 
 /// What a settings change does to what Copilot reads (`Dashboard::adds_accounts`).
@@ -930,7 +936,7 @@ pub struct Dashboard {
     /// again: they go if Copilot then fails as a whole for want of a sign-in (`signed_out_of_discovery`).
     kept_rows: Vec<String>,
     /// What `save_snapshots` last wrote, so saving what's unchanged writes nothing (#353).
-    saved_snapshots: Option<SavedSnapshots>,
+    saved_snapshots: Option<serde_json::Value>,
     /// How many times `save_snapshots` wrote, for the headless UI tests.
     snapshot_writes: usize,
     /// The window placement last saved (#194), and one seen since that is saved once it stays the same for a tick,
@@ -2205,9 +2211,11 @@ impl Dashboard {
     }
 
     /// Writes `saving` for live data, unless it is what was last written (#353): a settings change, or a refresh request
-    /// that changes nothing, then writes once at most. The demo writes nothing.
+    /// that changes nothing, then writes once at most. What is written is compared, so what history adds to a row
+    /// doesn't count as a change (#358). The demo writes nothing.
     fn write_snapshots(&mut self, saving: SavedSnapshots, cx: &mut Context<Self>) {
-        if !matches!(self.source, DataSource::Live { .. }) || self.saved_snapshots.as_ref() == Some(&saving) {
+        let document = saving.document();
+        if !matches!(self.source, DataSource::Live { .. }) || self.saved_snapshots.as_ref() == Some(&document) {
             return;
         }
         let dir = SettingsHub::global(cx).dir();
@@ -2215,7 +2223,7 @@ impl Dashboard {
             codexbar_store::snapshots::save_copilot_snapshots(dir, &saving.accounts, &saving.discovered, &saving.kept);
         self.snapshot_writes += 1;
         // A failed write is tried again with the next save.
-        self.saved_snapshots = written.ok().map(|()| saving);
+        self.saved_snapshots = written.ok().map(|()| document);
     }
 
     /// How many times the snapshots were written, for the headless UI tests.
@@ -2291,23 +2299,15 @@ impl Dashboard {
         self.remember_restored(cx);
     }
 
-    /// Remembers the restored snapshots as written when they are what `snapshots.json` holds, so a settings change or
-    /// refresh request before the first fetch doesn't write the same again (SFL round 1 on #356). Anything restored
-    /// differently, filtered or enriched, is written with the next save.
+    /// Remembers the restored snapshots as written when saving them would write what `snapshots.json` holds, so a
+    /// settings change or refresh request before the first fetch doesn't write the same again (SFL round 1 on #356).
+    /// What history adds to a row isn't saved, so it doesn't count (#358). Anything restored differently, such as a row
+    /// filtered out, is written with the next save, as are snapshots saved before #350, which don't say how each Copilot
+    /// row was read (SFL round 2 on #356).
     fn remember_restored(&mut self, cx: &mut Context<Self>) {
-        let dir = SettingsHub::global(cx).dir();
-        // Snapshots saved before #350 don't say how each Copilot row was read: the next save must say so, so they are
-        // never taken as written (SFL round 2 on #356).
-        let Some(discovered) = codexbar_store::snapshots::load_discovered(dir) else {
-            return;
-        };
-        let on_disk = SavedSnapshots {
-            accounts: codexbar_store::snapshots::load_snapshots(dir),
-            discovered,
-            kept: codexbar_store::snapshots::load_kept(dir),
-        };
-        let shown = self.snapshot_state();
-        if shown == on_disk {
+        let on_disk = codexbar_store::snapshots::saved_document(SettingsHub::global(cx).dir());
+        let shown = self.snapshot_state().document();
+        if on_disk.as_ref() == Some(&shown) {
             self.saved_snapshots = Some(shown);
         }
     }

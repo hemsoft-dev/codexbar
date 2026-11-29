@@ -53,6 +53,8 @@ pub const NO_SEAT_NOTE: &str = "No Copilot seat on this account.";
 /// on #351).
 pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> {
     let mut rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
+    // Built once for the whole note, however many sentences it has (SFL round 3 on #360).
+    let names = Names::new(orgs);
     while !rest.is_empty() {
         let sentence = match rest.strip_prefix("It shows ") {
             Some(shown) => shown.split_once("'s AI credits."),
@@ -61,7 +63,7 @@ pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> 
         let Some((list, after)) = sentence else {
             return Some(false);
         };
-        if !names_only(list, orgs) {
+        if !joined_from(list.as_bytes(), &names) {
             return Some(false);
         }
         rest = after.trim_start();
@@ -69,44 +71,75 @@ pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> 
     Some(true)
 }
 
-/// Whether `list` is one or more of `orgs` joined by " and ", in any capitalization: Copilot groups an organization's
-/// billing that way, so a record that only recapitalizes it still bills the same one (#353). Each place a name can
-/// start is tried once, so a note naming one organization many times, from duplicate records, or names that themselves
-/// hold " and ", take time linear in its length rather than growing with every repeat (#353).
-fn names_only(list: &str, orgs: &[String]) -> bool {
-    joined_from(list.as_bytes(), &distinct_names(orgs))
+/// The longest configured name a seatless note is checked against, in bytes: far beyond the 39 characters GitHub
+/// allows an organization's name, so every real one is checked. Reading no further than this from each place a name
+/// can start keeps the check linear, whatever names are configured (SFL round 2 on #360). A note naming a longer one
+/// counts as naming an organization not billed, so its row is read again with the next fetch.
+const LONGEST_NAME: usize = 255;
+
+/// The non-empty configured names up to `LONGEST_NAME`, each once whatever its capitalization, as a trie of their
+/// lowercase bytes: built in one pass over them, with no name's matches copied into another's (SFL round 2 on #360).
+struct Names {
+    /// The node each node leads to on a lowercase byte; node 0 is the root.
+    next: std::collections::HashMap<(usize, u8), usize>,
+    /// Whether a name ends at each node.
+    ends: Vec<bool>,
 }
 
-/// The non-empty names in `orgs`, each once whatever its capitalization.
-fn distinct_names(orgs: &[String]) -> Vec<&[u8]> {
-    // Each name once by its lowercase form, in one pass however many records there are (SFL round 2 on #356).
-    let mut seen = std::collections::HashSet::new();
-    orgs.iter()
-        .filter(|org| !org.is_empty() && seen.insert(org.to_ascii_lowercase()))
-        .map(|org| org.as_bytes())
-        .collect()
+impl Names {
+    fn new(orgs: &[String]) -> Self {
+        let mut names = Names {
+            next: std::collections::HashMap::new(),
+            ends: vec![false],
+        };
+        for org in orgs.iter().filter(|org| !org.is_empty() && org.len() <= LONGEST_NAME) {
+            let mut node = 0;
+            for byte in org.bytes() {
+                let fresh = names.ends.len();
+                node = *names.next.entry((node, byte.to_ascii_lowercase())).or_insert(fresh);
+                if node == fresh {
+                    names.ends.push(false);
+                }
+            }
+            names.ends[node] = true;
+        }
+        names
+    }
 }
 
-/// Whether `list` is one or more of `names` joined by " and ", ignoring ASCII case: `starts` marks where a name can
-/// begin, each tried once.
-fn joined_from(list: &[u8], names: &[&[u8]]) -> bool {
+/// Whether `list` is one or more of `names` joined by " and ", in any capitalization: Copilot groups an organization's
+/// billing that way, so a record that only recapitalizes it still bills the same one (#353). `starts` marks where a
+/// name can begin, each read once through the trie, at most as far as the longest name, and the read stops once no
+/// later start is marked (SFL round 2 on #360). So a list naming an organization many times, from duplicate records,
+/// or names that themselves hold " and ", take time linear in its length (#353) and the names' (#358).
+fn joined_from(list: &[u8], names: &Names) -> bool {
     const AND: &[u8] = b" and ";
     let mut starts = vec![false; list.len() + 1];
     starts[0] = true;
+    let mut furthest = 0;
     for start in 0..list.len() {
+        if start > furthest {
+            return false;
+        }
         if !starts[start] {
             continue;
         }
-        for name in names {
-            let end = start + name.len();
-            if end > list.len() || !list[start..end].eq_ignore_ascii_case(name) {
+        let mut node = 0;
+        for (end, byte) in list.iter().enumerate().skip(start) {
+            let Some(&child) = names.next.get(&(node, byte.to_ascii_lowercase())) else {
+                break;
+            };
+            node = child;
+            if !names.ends[node] {
                 continue;
             }
-            if end == list.len() {
+            let after = end + 1;
+            if after == list.len() {
                 return true;
             }
-            if list[end..].starts_with(AND) {
-                starts[end + AND.len()] = true;
+            if list[after..].starts_with(AND) {
+                starts[after + AND.len()] = true;
+                furthest = furthest.max(after + AND.len());
             }
         }
     }
@@ -1508,6 +1541,87 @@ mod tests {
             answer.recv_timeout(StdDuration::from_secs(10)),
             Ok(Some(false)),
             "globex isn't billed, and saying so takes no time"
+        );
+    }
+
+    // #358: a note whose sentence breaks off names nothing it can be checked against, and an empty configured
+    // organization names no organization.
+    #[test]
+    fn a_broken_off_note_or_an_empty_organization_names_no_one() {
+        let orgs = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let shown = "No Copilot seat on this account. It shows acme's AI credits.";
+        assert_eq!(
+            seatless_note_names_only("No Copilot seat on this account. It shows acme", &orgs(&["acme"])),
+            Some(false)
+        );
+        assert_eq!(seatless_note_names_only(shown, &orgs(&["", "acme"])), Some(true));
+        assert_eq!(seatless_note_names_only(shown, &orgs(&[""])), Some(false));
+    }
+
+    // SFL round 2 on #360: many configured names that each end a prefix of a long one cost nothing to set up, however
+    // long that one is, even for a short note.
+    #[test]
+    fn names_that_end_each_prefix_of_a_long_one_are_checked_at_once() {
+        let mut orgs: Vec<String> = (1..=2_000).map(|len| "a".repeat(len)).collect();
+        orgs.push("a".repeat(100_000));
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send((
+                seatless_note_names_only("No Copilot seat on this account. It shows aaa's AI credits.", &orgs),
+                seatless_note_names_only("No Copilot seat on this account. It shows a and b's AI credits.", &orgs),
+            ));
+        });
+        assert_eq!(
+            answer.recv_timeout(StdDuration::from_secs(3)),
+            Ok((Some(true), Some(false))),
+            "aaa is configured and b isn't, and saying so takes no time"
+        );
+    }
+
+    // SFL round 3 on #360: a note of many sentences, with many configured names, sets the names up once, not once a
+    // sentence.
+    #[test]
+    fn a_note_of_many_sentences_sets_its_names_up_once() {
+        let mut orgs: Vec<String> = (0..1_000).map(|i| format!("org-{i:04}-{}", "x".repeat(190))).collect();
+        orgs.push("acme".to_owned());
+        let sentences = "It shows acme's AI credits. ".repeat(2_000);
+        let note = format!("No Copilot seat on this account. {sentences}");
+        let unread = format!("{note}globex's AI credits couldn't be read with it.");
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send((
+                seatless_note_names_only(note.trim_end(), &orgs),
+                seatless_note_names_only(&unread, &orgs),
+            ));
+        });
+        assert_eq!(
+            answer.recv_timeout(StdDuration::from_secs(10)),
+            Ok((Some(true), Some(false))),
+            "every sentence names acme, globex isn't configured, and saying so takes no time"
+        );
+    }
+
+    // #358: a long name that only begins like the note at every place a name can start costs one pass, not its length
+    // at each of those places.
+    #[test]
+    fn a_long_name_that_only_begins_like_the_note_is_checked_at_once() {
+        let repeats = 60_000;
+        let names = vec!["acme"; repeats].join(" and ");
+        let note = format!("No Copilot seat on this account. It shows {names}'s AI credits.");
+        // Half the note, so it fits at each of the first half's starts and runs until "globex" there.
+        let long = format!("{} and globex", vec!["acme"; repeats / 2].join(" and "));
+        let orgs = vec![long, "acme".to_owned()];
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send((
+                seatless_note_names_only(&note, &orgs),
+                seatless_note_names_only(&note, &orgs[..1]),
+            ));
+        });
+        assert_eq!(
+            answer.recv_timeout(StdDuration::from_secs(10)),
+            Ok((Some(true), Some(false))),
+            "every name is acme, the long name never occurs, and saying so takes no time"
         );
     }
 
