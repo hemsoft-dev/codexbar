@@ -2214,11 +2214,8 @@ impl Dashboard {
     /// that changes nothing, then writes once at most. What is written is compared, so what history adds to a row
     /// doesn't count as a change (#358). The demo writes nothing.
     fn write_snapshots(&mut self, saving: SavedSnapshots, cx: &mut Context<Self>) {
-        if !matches!(self.source, DataSource::Live { .. }) {
-            return;
-        }
         let document = saving.document();
-        if self.saved_snapshots.as_ref() == Some(&document) {
+        if !matches!(self.source, DataSource::Live { .. }) || self.saved_snapshots.as_ref() == Some(&document) {
             return;
         }
         let dir = SettingsHub::global(cx).dir();

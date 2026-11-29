@@ -93,16 +93,19 @@ fn distinct_names(orgs: &[String]) -> Vec<&[u8]> {
 /// at every start instead compared up to every name's length there, their product. Names that hold " and " make this
 /// the word break problem, which no known algorithm solves in linear time.
 fn joined_from(list: &[u8], names: &[&[u8]]) -> bool {
-    const AND: &[u8] = b" and ";
     // An NFA builds in time linear in the names. The DFA the builder picks for a few names fills every state's
-    // transitions, which for one long name that repeats itself took seconds.
-    let Ok(matcher) = aho_corasick::AhoCorasick::builder()
+    // transitions, which for one long name that repeats itself took seconds. Names too many for the automaton's ids
+    // can't be checked, so the note isn't taken as naming only them.
+    aho_corasick::AhoCorasick::builder()
         .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
         .ascii_case_insensitive(true)
         .build(names)
-    else {
-        return false;
-    };
+        .is_ok_and(|matcher| joined_by(list, &matcher))
+}
+
+/// `joined_from` with the names' `matcher` built.
+fn joined_by(list: &[u8], matcher: &aho_corasick::AhoCorasick) -> bool {
+    const AND: &[u8] = b" and ";
     let mut starts = vec![false; list.len() + 1];
     starts[0] = true;
     for found in matcher.find_overlapping_iter(list) {
@@ -1516,6 +1519,20 @@ mod tests {
             Ok(Some(false)),
             "globex isn't billed, and saying so takes no time"
         );
+    }
+
+    // #358: a note whose sentence breaks off names nothing it can be checked against, and an empty configured
+    // organization names no organization.
+    #[test]
+    fn a_broken_off_note_or_an_empty_organization_names_no_one() {
+        let orgs = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let shown = "No Copilot seat on this account. It shows acme's AI credits.";
+        assert_eq!(
+            seatless_note_names_only("No Copilot seat on this account. It shows acme", &orgs(&["acme"])),
+            Some(false)
+        );
+        assert_eq!(seatless_note_names_only(shown, &orgs(&["", "acme"])), Some(true));
+        assert_eq!(seatless_note_names_only(shown, &orgs(&[""])), Some(false));
     }
 
     // #358: a long name that only begins like the note at every place a name can start costs one pass, not its length
