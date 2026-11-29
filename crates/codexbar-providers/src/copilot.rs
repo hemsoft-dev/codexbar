@@ -53,6 +53,11 @@ pub const NO_SEAT_NOTE: &str = "No Copilot seat on this account.";
 /// on #351).
 pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> {
     let mut rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
+    // A note naming no one left out only names too long to check (#362): it holds while such a name is billed, and
+    // not once that billing is gone (SFL round 1 on #364).
+    if rest.is_empty() {
+        return Some(orgs.iter().any(|org| org.len() > LONGEST_NAME));
+    }
     // Built once for the whole note, however many sentences it has (SFL round 3 on #360).
     let names = Names::new(orgs);
     while !rest.is_empty() {
@@ -2801,6 +2806,22 @@ mod tests {
             outcome,
             AccountOutcome::Failed { account, .. } if *account == own
         )));
+    }
+
+    #[test]
+    fn a_note_naming_no_one_holds_only_while_a_name_too_long_to_check_is_billed() {
+        // SFL round 1 on #364: with only a long name billed the note names no one; once that billing is gone, the
+        // restored row must count as stale.
+        let long = "x".repeat(LONGEST_NAME + 1);
+        assert_eq!(
+            seatless_note_names_only(NO_SEAT_NOTE, std::slice::from_ref(&long)),
+            Some(true)
+        );
+        assert_eq!(seatless_note_names_only(NO_SEAT_NOTE, &[]), Some(false));
+        assert_eq!(
+            seatless_note_names_only(NO_SEAT_NOTE, &["acme".to_owned()]),
+            Some(false)
+        );
     }
 
     #[test]
