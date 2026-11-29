@@ -61,7 +61,7 @@ impl Drop for Contained {
         if let Some(folder) = &self.folder
             && matches!(self.child.try_wait(), Ok(Some(_)))
         {
-            let _ = std::fs::remove_dir_all(folder);
+            terminal::leave(folder);
         }
     }
 }
@@ -186,8 +186,11 @@ mod terminal {
     /// The script that runs `command` as configured (environment, folder, arguments) and records its exit code.
     pub(super) fn script(command: &Command, dir: &Path) -> Vec<u8> {
         let file = |name: &str| quote(dir.join(name).as_os_str());
+        // The folder is the script's while it runs (`leave`, #363): one `Contained` already gave up on runs nothing.
+        let mut script = b"#!/bin/sh\nmkdir ".to_vec();
+        script.extend(file("claim"));
         // The waiter's process id and CodexBar's (tests may write only the waiter's).
-        let mut script = b"#!/bin/sh\nread -r waiter app < ".to_vec();
+        script.extend_from_slice(b" 2>/dev/null || exit 1\nread -r waiter app < ");
         script.extend(file("waiter"));
         // The code is written beside the status file and renamed onto it, so the waiter never reads it half written.
         script.extend_from_slice(b"\npublish() { echo \"$1\" > ");
@@ -198,9 +201,13 @@ mod terminal {
         script.extend(file("status"));
         // The last thing the script does, once its status is out and what a cancelled CLI started has ended: what
         // `close_console` waits for.
+        // A folder `Contained` left to the script as it was dropped (`dropped`) goes with it.
         script.extend_from_slice(b"; }\nend() { touch ");
         script.extend(file("ended"));
-        script.extend_from_slice(b" 2>/dev/null");
+        script.extend_from_slice(b" 2>/dev/null; [ ! -f ");
+        script.extend(file("dropped"));
+        script.extend_from_slice(b" ] || rm -rf ");
+        script.extend(quote(dir.as_os_str()));
         // Closing the terminal hangs the script up: that is a sign-in that didn't finish, reported once what the CLI
         // started has ended too (`settle`, SFL round 5 on #347). An interrupt (Ctrl+C) or terminate signal leaves the
         // terminal open, so what the CLI started is waited for as for a stopped sign-in, not for 3 s only (SFL round 2 on
@@ -252,7 +259,9 @@ mod terminal {
         if let Some(dir) = command.get_current_dir() {
             script.extend_from_slice(b"cd ");
             script.extend(quote(dir.as_os_str()));
-            script.extend_from_slice(b" || exit 1\n");
+            // A folder that can't be entered is a sign-in that failed: reported, and the script ends as any does, so a
+            // folder left to it still goes (SFL round 1 on #365).
+            script.extend_from_slice(b" || { publish 1; end; exit 1; }\n");
         }
         // The CLI writes its own process id before it starts (`cli`), so the watchdog can stop it without looking for
         // it (#359); `exec` keeps the id.
@@ -367,7 +376,9 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// then waits for the status.
     ///
     /// The script's hang-up trap runs the same, without waiting for the waiter (`$2` is `-`), before it reports a closed
-    /// terminal: a process the CLI started that survives the hang-up is waited for as well, for the 3 s only. Its
+    /// terminal: a process the CLI started that survives the hang-up is waited for as well, for the 3 s only. A kill
+    /// that didn't go out then, as when the terminate signal went late, is tried for up to 10 s more while the CLI runs
+    /// (Codex on #365), as it is when a stop's wait ends for CodexBar being gone (SFL round 2 on #365). Its
     /// interrupt trap (`$2` is `+`) waits as long as a stop does: the terminal is still open.
     ///
     /// It settles, and signals, only while the script (`$1`, kept as `script`: inside a function `$1` is the function's
@@ -375,28 +386,74 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     ///
     /// A helper process renews the mark every half second, so `close_console` waits while one look at what runs is slow
     /// (#354). It also stops the CLI by the id the CLI wrote as it started (`direct`, `cli`), whatever the looks are
-    /// doing, so a `pgrep` that never answers can't keep the CLI running (SFL rounds 1 to 3 on #361). The settle sends
-    /// that id the terminate signal with its own (`mark.termed`), once the first look has listed what runs, as before
-    /// #354, so a helper a wrapper leaves on its way out is listed first. If no terminate signal went in 20 s, the first
-    /// look is taken as stuck and the helper sends it; either way it kills the CLI 5 s after the terminate signal. It
-    /// tries again each half second until the id is out (SFL round 4 on #361). The id is read as the settle starts, so
-    /// a sign-in that deletes the script folder as it is cancelled still has it (SFL round 5 on #361). It is signalled
+    /// doing, so a `pgrep` that never answers can't keep the CLI running (SFL rounds 1 to 3 on #361). The CLI gets the
+    /// terminate signal once (#363): whoever is about to send it claims it first (`mark.term`, a folder made in one
+    /// step), only once its own lookup has answered, with nothing left between the claim and the `kill` that could
+    /// stall. So two senders due together send it once (SFL round 2 on #365), and a sender stuck in a lookup holds no
+    /// claim (SFL round 1 on #365). The claim is also what says the signal went out, so no later write it needs can
+    /// fail and leave the kill waiting for it (SFL round 3 on #365). A claim that can't be made, with no `mark.term`
+    /// there, isn't another sender's: the signal goes out anyway, and the kill follows once the settle has started 3
+    /// tries at it or the helper 10 (SFL round 4 on #365). Only a try that started counts, so tries held back while
+    /// another is stuck never bring the kill before the terminate signal (SFL round 5 on #365). The settle's signals
+    /// all go through `kill_cli`, which looks nothing up itself: each try runs beside the settle, one at a time
+    /// (`mark.finishing`), so a lookup that never answers holds that try, not the settle (SFL round 4 on #365). With no
+    /// lock to be had, up to 6 tries still run beside it (SFL round 5 on #365). Lookups run through `asked`, whose
+    /// answer goes to a file of the caller's own (`mark.row.*`), so the `ps` or `pgrep` is the caller's own child and is
+    /// stopped with a try, on macOS too, whose `sh` forks a subshell for `$(...)` (SFL round 5 on #365). A file that
+    /// can't be written isn't read, so no earlier answer left in it is taken for this one (SFL round 4 on #365): the
+    /// lookup is then read as it answers through `$(...)`, so the CLI can still be signalled by its id once the script
+    /// folder has gone (Codex on #365). The settle sends it once the first look has
+    /// listed what runs, as before #354, so a helper
+    /// a wrapper leaves on its way out is listed first, with the script's other children, the CLI among them; by its id
+    /// only when that `pgrep`, or the check that the settle is still the script's, failed (SFL round 1 on #365). If no
+    /// terminate signal went in 20 s, the first look is taken as stuck and the helper sends it by the id. The CLI is
+    /// killed 3 s after the terminate signal by the settle, timed from the first of its tries that saw the signal had
+    /// gone out, as it goes out beside the settle (Codex on #365), 5 s after it by the helper, and never before it: until it
+    /// went out, the settle sends it again instead. The helper tries again each half second until the id is out (SFL
+    /// round 4 on #361). Each try runs beside the helper, one at a time (`mark.trying`), its id kept (`mark.worker`) so
+    /// that what it runs isn't taken for what the CLI started, and it is stopped with the helper (SFL round 3 on #365),
+    /// with what it runs, and its lock removed, so a settle that follows on the same mark, as an interrupt's does, still
+    /// tries (Codex on #365).
+    /// Its lookup writes to a file (`mark.row.*`) rather than being read through `$(...)`, so the `ps` is the try's
+    /// own child, not a subshell's, on macOS too, whose `sh` forks one for it.
+    /// So does the settle's last kill try once its wait has ended (`finish`): that wait takes no lookup of its own, so
+    /// it always ends within its 10 s (SFL round 3 on #365). So a `ps` that never answers
+    /// holds the try, not the mark (#363). The id is read as the settle starts (SFL round 5 on #361), and the
+    /// folder stays until the script ends (`leave`, #363). It is signalled
     /// only while `ps` shows it as the script's child and not a zombie (`cli_runs`): the script is then alive and still
     /// waiting for it, so the id can't have gone to another process, even when the script was killed outright and never
     /// marked anything (SFL round 5 on #361). Between that look and the signal are microseconds in which the CLI would
-    /// have to end, be reaped and its id be handed to another process. While it is the script's child the CLI counts as
-    /// running, so two looks that find nothing else, a CLI in a session of its own and `pgrep` failing, can't end the
-    /// stop before the kill (SFL round 5 on #361). The helper starts before anything else that could stall: what an
-    /// earlier watchdog saw is read after it, with a built-in (SFL round 5 on #361). Once the CLI is
-    /// killed (`mark.killed`) the helper renews the mark only for 10 s after the last look ended (`mark.look`), so a look
-    /// that never answers no longer keeps the sign-in busy, waiting only on what the CLI started (#359). The kill counts
-    /// when the CLI's own id was signalled or had already ended, or when the `pgrep` that found what to kill answered
-    /// (exit 0 or 1), and is tried again with each later look until it does (SFL round 2 on #361). Return, which ends
+    /// have to end, be reaped and its id be handed to another process. A `ps` that fails without saying there is no such
+    /// process (exit 1) tells nothing: the CLI isn't taken for ended, so neither signalled nor counted as killed (#363).
+    /// Nor does one that exits 1 while the id still answers `kill -0`, as `ps` also does on some errors (SFL round 2 on
+    /// #365).
+    /// While it is the script's child, or may be, the CLI counts as running, so two looks that find nothing else, a CLI
+    /// in a session of its own and `pgrep` failing, can't end the stop before the kill (SFL round 5 on #361). The helper
+    /// starts before anything else that could stall: what an earlier watchdog saw is read after it, with a built-in (SFL
+    /// round 5 on #361). Once the CLI is killed (`mark.killed`) the helper renews the mark only for 10 s after the last
+    /// look ended (`mark.look`), so a look that never answers no longer keeps the sign-in busy, waiting only on what the
+    /// CLI started (#359), and then ends (#363). The kill counts when the `pgrep` that found what to kill answered (exit
+    /// 0 or 1), or, when it or the check before it failed, the CLI's own id was signalled or had already ended, and is
+    /// tried again with each
+    /// later look until it does (SFL round 2 on #361). Return, which ends
     /// the wait, is read only once the kill is marked, as before #359, so it never takes input the CLI would read (SFL
     /// rounds 3 and 4 on #361); the helper then stops renewing the mark (`mark.done`). It stops once the settle is no longer its
     /// parent, isn't waited for, and neither are the processes it starts.
     const SETTLE: &[u8] = b"script=$1
-mine() { [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$script\" ]; }
+rows=$3.row
+asked() {
+  said=
+  answered=
+  if { \"$@\" 2>/dev/null; echo \"= $?\"; } > \"$rows\" 2>/dev/null; then
+    while read -r line; do
+      case \"$line\" in \"= \"*) answered=${line#= } ;; *) said=\"$said $line\" ;; esac
+    done 2>/dev/null < \"$rows\"
+  else
+    said=$(\"$@\" 2>/dev/null)
+    answered=$?
+  fi
+}
+mine() { asked ps -o ppid= -p $$; set -- $said; [ \"${1:-}\" = \"$script\" ]; }
 mine || exit 0
 touch \"$3\" 2>/dev/null
 mark=$3
@@ -439,38 +496,85 @@ running() {
   [ $# -gt 3 ] || return 1
   case \"$3\" in *Z*) return 1 ;; esac
   [ \"$4\" != \"$beat\" ] || return 1
+  [ -z \"$worker\" ] || [ \"$4\" != \"$worker\" ] || return 1
+  case \" $finishers \" in *\" $1 \"* | *\" $4 \"*) return 1 ;; esac
   [ -z \"$2\" ] || [ \"$(stamp \"$1\")\" = \"$2\" ]
 }
 signal() {
-  mine || return 0
-  kids=$(pgrep -P \"$2\")
-  found=$?
-  for child in $kids; do [ \"$child\" = \"$$\" ] || kill \"-$1\" \"$child\" 2>/dev/null; done
+  mine || return 2
+  asked pgrep -P \"$2\"
+  kids=$said
+  found=${answered:-2}
+  spare=
+  if [ \"$1\" = TERM ]; then
+    [ \"$found\" -le 1 ] || return 1
+    mkdir \"$mark.term\" 2>/dev/null || [ ! -d \"$mark.term\" ] || ! known || spare=$cli
+  fi
+  for child in $kids; do [ \"$child\" = \"$$\" ] || [ \"$child\" = \"$spare\" ] || kill \"-$1\" \"$child\" 2>/dev/null; done
   [ \"$found\" -le 1 ]
 }
 cli=
 read -r cli 2>/dev/null < \"${mark%/*}/cli\"
 known() { [ -n \"$cli\" ] || read -r cli 2>/dev/null < \"${mark%/*}/cli\"; [ -n \"$cli\" ]; }
 cli_runs() {
-  set -- $(ps -o ppid= -o stat= -p \"$cli\" 2>/dev/null)
+  asked ps -o ppid= -o stat= -p \"$cli\"
+  found=$answered
+  [ -n \"$found\" ] || return 2
+  set -- $said
+  if [ $# = 0 ]; then [ \"$found\" = 1 ] && ! kill -0 \"$cli\" 2>/dev/null && return 1; return 2; fi
   [ \"$1\" = \"$script\" ] || return 1
   case \"$2\" in *Z*) return 1 ;; esac
 }
 direct() {
   known || return 1
-  cli_runs || return 0
-  kill \"-$1\" \"$cli\" 2>/dev/null
+  cli_runs
+  case $? in
+    0)
+      [ \"$1\" != TERM ] || mkdir \"$mark.term\" 2>/dev/null || [ ! -d \"$mark.term\" ] || return 0
+      kill \"-$1\" \"$cli\" 2>/dev/null || return 1
+      ;;
+    1) [ \"$1\" != TERM ] || mkdir \"$mark.term\" 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+  return 0
 }
+calls=0
+terms=0
+loose=0
+due=
 kill_cli() {
   [ ! -f \"$mark.killed\" ] || return 0
-  direct KILL
-  by_id=$?
-  signal KILL \"$script\"
-  [ \"$?\" != 0 ] && [ \"$by_id\" != 0 ] || touch \"$mark.killed\" 2>/dev/null
+  act=
+  if [ ! -d \"$mark.term\" ] && [ \"$terms\" -lt 3 ]; then
+    due=
+    act=TERM
+  else
+    [ -n \"$due\" ] || due=$((calls + 6))
+    calls=$((calls + 1))
+    [ \"$calls\" -le \"$due\" ] || act=KILL
+  fi
+  [ -n \"$act\" ] && [ ! -f \"$mark.finishing\" ] || return 0
+  if touch \"$mark.finishing\" 2>/dev/null; then
+    lock=1
+  else
+    [ \"$loose\" -lt 6 ] || return 0
+    loose=$((loose + 1))
+    lock=
+  fi
+  [ \"$act\" != TERM ] || terms=$((terms + 1))
+  ( rows=$mark.row.last
+    try_signal \"$act\"
+    [ -z \"$lock\" ] || rm -f \"$mark.finishing\" ) 2>/dev/null &
+  finishers=\"$finishers $!\"
+}
+try_signal() {
+  if signal \"$1\" \"$script\" || direct \"$1\"; then [ \"$1\" != KILL ] || touch \"$mark.killed\" 2>/dev/null; fi
 }
 child() { [ \"$(ps -o ppid= -p \"$1\" 2>/dev/null | tr -d \" \")\" = \"$$\" ]; }
 reader=
 beat=
+worker=
+finishers=
 seen=
 listed=
 note() {
@@ -483,20 +587,50 @@ note() {
 }
 list() { listed=$(tree \"$script\"); }
 keep() { echo \"$seen\" > \"$mark.seen.$$\" 2>/dev/null && mv -f \"$mark.seen.$$\" \"$mark.seen\" 2>/dev/null; }
-quit() { note; keep; for helper in $reader $beat; do child \"$helper\" && kill -KILL \"$helper\" 2>/dev/null; done; exit 0; }
+quit() {
+  note
+  keep
+  read -r worker 2>/dev/null < \"$mark.worker\"
+  if [ -n \"$worker\" ] && [ \"$(ps -o ppid= -p \"$worker\" 2>/dev/null | tr -d \" \")\" = \"$beat\" ]; then
+    pkill -KILL -P \"$worker\" 2>/dev/null
+    kill -KILL \"$worker\" 2>/dev/null
+    rm -f \"$mark.trying\"
+  fi
+  for finisher in $finishers; do
+    child \"$finisher\" || continue
+    pkill -KILL -P \"$finisher\" 2>/dev/null
+    kill -KILL \"$finisher\" 2>/dev/null
+  done
+  rm -f \"$mark.finishing\"
+  for helper in $reader $beat; do child \"$helper\" && kill -KILL \"$helper\" 2>/dev/null; done
+  exit 0
+}
 ( me=$(exec /bin/sh -c \"echo \\$PPID\")
   beats=0
   termed=
+  tried=0
   idle=0
   while [ \"$(ps -o ppid= -p \"$me\" 2>/dev/null | tr -d \" \")\" = \"$$\" ] && [ ! -f \"$mark.done\" ]; do
     beats=$((beats + 1))
-    if [ ! -f \"$mark.killed\" ]; then
-      [ -n \"$termed\" ] || [ ! -f \"$mark.termed\" ] || termed=$beats
-      [ -n \"$termed\" ] || [ \"$beats\" -lt 40 ] || ! direct TERM || termed=$beats
-      [ -z \"$termed\" ] || [ $((beats - termed)) -lt 10 ] || ! direct KILL || touch \"$mark.killed\" 2>/dev/null
-    fi
     if [ -f \"$mark.look\" ]; then rm -f \"$mark.look\"; idle=0; elif [ -f \"$mark.killed\" ]; then idle=$((idle + 1)); fi
-    [ \"$idle\" -ge 20 ] || touch \"$mark\" 2>/dev/null
+    [ \"$idle\" -lt 20 ] || exit 0
+    touch \"$mark\" 2>/dev/null
+    [ -n \"$termed\" ] || [ ! -d \"$mark.term\" ] || termed=$beats
+    act=
+    if [ ! -f \"$mark.killed\" ] && [ ! -f \"$mark.trying\" ]; then
+      if [ -z \"$termed\" ]; then
+        if [ \"$tried\" -ge 10 ]; then act=KILL; elif [ \"$beats\" -ge 40 ]; then act=TERM; fi
+      elif [ $((beats - termed)) -ge 10 ]; then
+        act=KILL
+      fi
+    fi
+    if [ -n \"$act\" ] && touch \"$mark.trying\" 2>/dev/null; then
+      ( rows=$mark.row.try
+        ! direct \"$act\" || [ \"$act\" = TERM ] || touch \"$mark.killed\"
+        rm -f \"$mark.trying\" ) 2>/dev/null &
+      echo \"$!\" > \"$mark.worker\" 2>/dev/null
+      [ \"$act\" != TERM ] || ! known || tried=$((tried + 1))
+    fi
     sleep 0.5
   done ) &
 beat=$!
@@ -527,7 +661,8 @@ look() {
 busy() {
   look
   touch \"$mark\" \"$mark.look\" 2>/dev/null
-  ! known || ! cli_runs || return 0
+  read -r worker 2>/dev/null < \"$mark.worker\"
+  if known; then cli_runs; [ \"$?\" = 1 ] || return 0; fi
   for entry in $pids; do
     pid=${entry%%=*}
     case \"$skip\" in *\" $pid \"*) continue ;; esac
@@ -538,21 +673,33 @@ busy() {
 }
 quiet=0
 settled() { if busy; then quiet=0; else quiet=$((quiet + 1)); fi; [ \"$quiet\" -ge 2 ]; }
+finish() {
+  hold=0
+  while [ ! -f \"$mark.killed\" ] && [ \"$hold\" -lt 20 ]; do
+    if known && ! kill -0 \"$cli\" 2>/dev/null; then break; fi
+    touch \"$mark\" 2>/dev/null
+    kill_cli
+    sleep 0.5
+    hold=$((hold + 1))
+  done
+  quit
+}
 list
-direct TERM
-signal TERM \"$1\"
-touch \"$3.termed\" 2>/dev/null
+kill_cli
 note
 keep
 tries=0
+term_try=
 while [ \"$tries\" -lt 30 ]; do
   touch \"$3\" 2>/dev/null
+  [ -n \"$term_try\" ] || [ ! -d \"$3.term\" ] || term_try=$tries
   settled && quit
   sleep 0.1
   tries=$((tries + 1))
 done
+[ -z \"$term_try\" ] || due=$(((term_try + 4) / 5))
 kill_cli
-[ \"$2\" != - ] || quit
+[ \"$2\" != - ] || finish
 told=
 while [ -d \"${3%/*}\" ] && [ ! -f \"$3.done\" ] && { [ -z \"$4\" ] || kill -0 \"$4\" 2>/dev/null; }; do
   touch \"$3\" 2>/dev/null
@@ -569,7 +716,7 @@ while [ -d \"${3%/*}\" ] && [ ! -f \"$3.done\" ] && { [ -z \"$4\" ] || kill -0 \
   fi
   sleep 0.5
 done
-quit
+finish
 ";
 
     /// Opens the script in Terminal (macOS) or the first terminal emulator found (Linux).
@@ -641,6 +788,63 @@ else exit 127; fi"#
         }
     }
 
+    /// Deletes a sign-in's script folder once its waiter has ended (`Contained`'s drop), unless its script still runs:
+    /// the watchdog reads the CLI's id from it, which a sign-in dropped without `close_console`, as Antigravity's dialog
+    /// is when cancelled, would take away before the watchdog's one-second check had seen the waiter go (#363). The
+    /// script then deletes it as it ends. Each side marks first and looks for the other's mark after (`dropped` here,
+    /// `ended` there), so at least one of them deletes it. A script the terminal starts only now finds its `claim` taken,
+    /// and runs nothing.
+    pub(super) fn leave(folder: &Path) {
+        if let Some(doomed) = given_up(folder) {
+            let _ = std::fs::remove_dir_all(doomed);
+        }
+    }
+
+    /// The folder `leave` deletes, if it deletes one: moved aside first, so a script the terminal starts while it goes
+    /// finds no folder to claim. Deleted in place, the `claim` taken for it would go before the folder, and such a
+    /// script could claim the folder again and start the CLI after the sign-in was given up (SFL round 1 on #365).
+    ///
+    /// A folder the script runs in, but `dropped` can't be written in, is left as it is: deleting it could take the
+    /// CLI's id from the watchdog (SFL round 2 on #365). So is a folder claimed here that can't be moved aside, under
+    /// any of a few fresh names: it stays claimed, so no script runs in it. Only an ended script's folder is ever
+    /// deleted where it is.
+    pub(super) fn given_up(folder: &Path) -> Option<std::path::PathBuf> {
+        // Without randomness the name is all zeros: a name like any other, tried and passed over if taken.
+        let fresh = || {
+            let mut name = [0u8; 8];
+            let _ = getrandom::fill(&mut name);
+            Some(name.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+        };
+        given_up_naming(folder, std::iter::repeat_with(fresh).take(4))
+    }
+
+    /// `given_up`, moving the folder aside under the first of `names` it can (`<folder>.gone-<name>`); a `None` name
+    /// ends the tries.
+    pub(super) fn given_up_naming(
+        folder: &Path,
+        names: impl IntoIterator<Item = Option<String>>,
+    ) -> Option<std::path::PathBuf> {
+        let ended = folder.join("ended");
+        let claimed_here = !ended.exists() && std::fs::create_dir(folder.join("claim")).is_ok();
+        if !claimed_here && !ended.exists() && (std::fs::write(folder.join("dropped"), "").is_err() || !ended.exists())
+        {
+            return None;
+        }
+        for name in names {
+            let Some(name) = name else {
+                break;
+            };
+            let mut aside = folder.as_os_str().to_owned();
+            aside.push(".gone-");
+            aside.push(name);
+            let aside = std::path::PathBuf::from(aside);
+            if std::fs::rename(folder, &aside).is_ok() {
+                return Some(aside);
+            }
+        }
+        (!claimed_here).then(|| folder.to_path_buf())
+    }
+
     /// Starts `command` in a terminal: the waiting child, with the script folder `Contained` deletes once it has ended.
     pub(super) fn spawn(command: &Command) -> std::io::Result<super::Contained> {
         spawn_with(command, launcher())
@@ -662,6 +866,12 @@ else exit 127; fi"#
     #[cfg(test)]
     pub(super) fn watchdog() -> Vec<u8> {
         [WAIT_FOR_WAITER, SETTLE].concat()
+    }
+
+    /// The settle alone, as the script's traps run it, for the tests.
+    #[cfg(test)]
+    pub(super) fn settle() -> &'static [u8] {
+        SETTLE
     }
 
     /// `spawn`, with `launch` the shell code that starts the script (`$1`) without waiting for it.
@@ -787,10 +997,12 @@ mod tests {
             .env_remove("ANTHROPIC_API_KEY")
             .current_dir("/tmp");
         let text = String::from_utf8(script(&command, Path::new("/tmp/x"))).unwrap();
-        assert!(text.starts_with("#!/bin/sh\nread -r waiter app < '/tmp/x/waiter'\n"));
+        assert!(text.starts_with(
+            "#!/bin/sh\nmkdir '/tmp/x/claim' 2>/dev/null || exit 1\nread -r waiter app < '/tmp/x/waiter'\n"
+        ));
         assert!(text.contains("export CLAUDE_CONFIG_DIR='/tmp/a b'\n"));
         assert!(text.contains("unset ANTHROPIC_API_KEY\n"));
-        assert!(text.contains("cd '/tmp' || exit 1\n"));
+        assert!(text.contains("cd '/tmp' || { publish 1; end; exit 1; }\n"));
         assert!(text.contains(r"'/opt/it'\''s/claude' 'auth' 'login' '--claudeai'"));
         assert!(
             text.contains(
@@ -1342,6 +1554,15 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         cli_running: bool,
         /// Whether the CLI started (`STUBBORN` notes it).
         cli_started: bool,
+        /// How many terminate signals the CLI noted (`COUNTING`).
+        terms: usize,
+        /// With `sleep` faked to note its half-second naps (`NAPS`), whether one more was taken in the 2 s after the
+        /// wait ended: only the heartbeat takes them while the settle is stuck in a look.
+        beating: Option<bool>,
+        /// For a lookup a fake `ps` left stuck, writing its id to `ps.hung`: whether it still ran as the wait ended.
+        hung: Option<bool>,
+        /// Seconds from the terminate signal reaching the CLI (`GRACEFUL` notes it) to the kill's mark, if both came.
+        grace: Option<f64>,
     }
 
     /// The fake tools a stopped sign-in's script runs with (`stop_with_stalled_look`).
@@ -1356,6 +1577,8 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         fakes: &'a [(&'a str, &'a str)],
         /// When to kill the script outright, with no trap run.
         end_script_after: Option<Duration>,
+        /// Whether CodexBar's process id, written beside the waiter's, is already gone.
+        app_gone: bool,
     }
 
     impl Default for Look<'_> {
@@ -1366,6 +1589,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
                 stalls: 0,
                 fakes: &[],
                 end_script_after: None,
+                app_gone: false,
             }
         }
     }
@@ -1400,10 +1624,17 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
                 format!("#!/bin/sh\nfor last; do :; done\n{lines}\nexec {} \"$@\"\n", real(tool)),
             );
         }
-        let mut gone = Command::new("true").spawn().unwrap();
-        let gone_id = gone.id();
-        gone.wait().unwrap();
-        std::fs::write(dir.join("waiter"), gone_id.to_string()).unwrap();
+        let gone = || {
+            let mut gone = Command::new("true").spawn().unwrap();
+            let id = gone.id();
+            gone.wait().unwrap();
+            id
+        };
+        let waiter = match look.app_gone {
+            true => format!("{} {}", gone(), gone()),
+            false => gone().to_string(),
+        };
+        std::fs::write(dir.join("waiter"), waiter).unwrap();
         let mut command = Command::new(cli[0]);
         command.args(&cli[1..]);
         let path = dir.join("script.sh");
@@ -1433,10 +1664,38 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             std::thread::sleep(after);
             let _ = shell.kill();
         }
-        super::terminal::await_status(&dir, Duration::from_secs(2));
+        // As long as `close_console` gives the watchdog to start, so a loaded machine doesn't end the wait first.
+        super::terminal::await_status(&dir, super::CLI_STOP);
         let waited = started.elapsed();
         waiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        let lines = |path: &Path| std::fs::read_to_string(path).map_or(0, |text| text.lines().count());
+        let naps = tools.join("sleep.naps");
+        let beating = naps.exists().then(|| {
+            let before = lines(&naps);
+            std::thread::sleep(Duration::from_secs(2));
+            lines(&naps) > before
+        });
+        let terms = lines(&dir.join("cli.started.terms"));
         let ended = dir.join("ended").exists();
+        let termed_at = std::fs::read_to_string(dir.join("cli.started.termat"))
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok());
+        let killed_at = std::fs::metadata(dir.join("stopping.killed"))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|at| at.as_secs_f64());
+        let grace = termed_at.zip(killed_at).map(|(termed, killed)| killed - termed);
+        // A lookup a fake `ps` left stuck, if it wrote its id: whether it outlived the stop.
+        let hung = std::fs::read_to_string(tools.join("ps.hung"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let hung_start = start_of(&hung);
+        let hung_running = !hung.is_empty() && runs(&hung);
+        if hung_running && !hung_start.is_empty() && start_of(&hung) == hung_start {
+            let _ = Command::new("kill").args(["-KILL", &hung]).status();
+        }
         let cli_id = std::fs::read_to_string(dir.join("cli"))
             .unwrap_or_default()
             .trim()
@@ -1461,8 +1720,35 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             stalled: (!stalled.is_empty()).then_some(seen),
             cli_running,
             cli_started,
+            terms,
+            beating,
+            hung: (!hung.is_empty()).then_some(hung_running),
+            grace,
         }
     }
+
+    /// Shell lines for a fake `ps` that tell whether the caller is a try the settle runs beside it: `ps`'s parent's
+    /// parent is the settle, whose own parent is the script, the leader of the process group. `$R` is the real `ps`.
+    const FROM_A_TRY: &str = "R=/bin/ps; [ -x \"$R\" ] || R=/usr/bin/ps\ng=$(\"$R\" -o pgid= -p $$ | tr -d \" \")\na=$(\"$R\" -o ppid= -p $PPID | tr -d \" \")\nb=$(\"$R\" -o ppid= -p \"$a\" | tr -d \" \")\n";
+
+    /// A CLI that notes each terminate signal it gets (`Stalled::terms`) and goes on, so the watchdog kills it. It ends on
+    /// its own after 120 s, like `STUBBORN`, so a test of a broken stop still ends.
+    const COUNTING: &[&str] = &[
+        "perl",
+        "-e",
+        r#"open(my $f, '>', $ENV{STARTED}); $SIG{TERM} = sub { open(my $t, '>>', "$ENV{STARTED}.terms") or return; print $t "t\n"; close $t }; sleep 1 for 1 .. 120"#,
+    ];
+
+    /// A CLI that notes when the terminate signal reached it (`Stalled::grace`) and goes on, so the watchdog kills it;
+    /// it ends on its own after 120 s.
+    const GRACEFUL: &[&str] = &[
+        "perl",
+        "-e",
+        r#"use Time::HiRes; open(my $f, '>', $ENV{STARTED}); $SIG{TERM} = sub { open(my $t, '>', "$ENV{STARTED}.termat") or return; printf $t "%.3f\n", Time::HiRes::time(); close $t }; sleep 1 for 1 .. 120"#,
+    ];
+
+    /// A fake `sleep` that notes each half-second nap (`Stalled::beating`).
+    const NAPS: (&str, &str) = ("sleep", "[ \"$last\" != 0.5 ] || echo >> \"$0.naps\"");
 
     /// A CLI that ignores the terminate signal, so the watchdog kills it, and runs well beyond any test's wait, so
     /// none passes by its ending on its own (SFL round 5 on #361).
@@ -1472,15 +1758,24 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         "open(my $f, '>', $ENV{STARTED}) if $ENV{STARTED}; $SIG{TERM} = 'IGNORE'; sleep 120",
     ];
 
+    /// `STUBBORN` in a session of its own, so neither the tree nor the script's session or group finds it.
+    const ALONE: &[&str] = &[
+        "perl",
+        "-e",
+        "use POSIX; POSIX::setsid(); open(my $f, '>', $ENV{STARTED}) if $ENV{STARTED}; $SIG{TERM} = 'IGNORE'; sleep 120",
+    ];
+
     // #359: once the CLI is killed, a look that never answers keeps the stopped sign-in busy for 10 s after the last
     // look ended, not until it answers: the mark then lapses and the wait ends while the watchdog is still stuck. The
     // CLI here ignores the terminate signal, so it is killed, and the next look's `pgrep` hangs. The wait lasts the 10 s
-    // and the 5 s the mark counts for, not less (SFL round 2 on #361).
+    // and the 5 s the mark counts for, not less (SFL round 2 on #361). The heartbeat then ends rather than going on
+    // with nothing to renew (#363).
     #[test]
     fn a_look_that_never_answers_once_the_cli_is_killed_holds_a_stop_only_for_a_while() {
         let look = Look {
             stall: "[ -f \"$KILLED\" ]",
             stalls: 120,
+            fakes: &[NAPS],
             ..Look::default()
         };
         let stop = stop_with_stalled_look("stalled-look", STUBBORN, look);
@@ -1493,6 +1788,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             "the stalled look held the stop for 15 s or so: stalled at {stalled:?}, released at {:?}",
             stop.waited
         );
+        assert_eq!(stop.beating, Some(false), "the heartbeat ended with its bound");
     }
 
     // SFL rounds 1 to 4 on #361: a look that stalls before the CLI is killed, here the first `pgrep`, before the
@@ -1509,7 +1805,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         };
         let stop = stop_with_stalled_look("stalled-first-look", STUBBORN, look);
         assert!(stop.stalled.is_some(), "the first look stalled");
-        assert!(stop.cli_started, "the CLI ran");
+        assert!(stop.cli_started, "the CLI ran: {:?}", stop.waited);
         assert!(!stop.cli_running, "the CLI was stopped by its own id");
         assert!(!stop.ended, "the wait ended while the watchdog was still stuck");
         assert!(
@@ -1547,12 +1843,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             before: "exit 3",
             ..Look::default()
         };
-        let cli = &[
-            "perl",
-            "-e",
-            "use POSIX; POSIX::setsid(); open(my $f, '>', $ENV{STARTED}) if $ENV{STARTED}; $SIG{TERM} = 'IGNORE'; sleep 120",
-        ];
-        let stop = stop_with_stalled_look("own-session-cli", cli, look);
+        let stop = stop_with_stalled_look("own-session-cli", ALONE, look);
         assert!(stop.cli_started, "the CLI ran");
         assert!(!stop.cli_running, "the CLI was killed before the stop ended");
         assert!(stop.ended, "the stop ended: {:?}", stop.waited);
@@ -1604,6 +1895,802 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             "the heartbeat's kill was due: {:?}",
             stop.waited
         );
+    }
+
+    // #363: the settle sends the CLI the terminate signal with the script's other children, and no more by its id: a
+    // CLI that put the default handler back after the first could be cut short by a second.
+    #[test]
+    fn a_stopped_cli_gets_the_terminate_signal_once() {
+        let stop = stop_with_stalled_look("terminate-once", COUNTING, Look::default());
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.ended, "the stop ended: {:?}", stop.waited);
+        assert_eq!(stop.terms, 1, "one terminate signal");
+    }
+
+    // #363: with every `pgrep` failing, a lookup of the CLI that fails without saying there is no such process (here
+    // for the first 8 s) tells nothing: the CLI isn't taken for ended, the kill isn't counted, and the stop goes on
+    // until a lookup that answers lets the CLI be killed by its id. The CLI is in a session of its own, so only that
+    // lookup finds it.
+    #[test]
+    fn a_failed_lookup_of_the_cli_neither_ends_the_stop_nor_counts_as_its_kill() {
+        stop_with_failed_lookups("failed-cli-lookup", "exit 2");
+    }
+
+    // SFL round 2 on #365: `ps` can fail with exit 1 and print nothing, as it does for no such process (procps when
+    // it can't select the ids, Apple's when it can't allocate). That still tells nothing while the id runs.
+    #[test]
+    fn a_lookup_that_fails_as_for_no_such_process_tells_nothing_while_the_cli_runs() {
+        stop_with_failed_lookups("failed-cli-lookup-1", "exit 1");
+    }
+
+    /// `ALONE` stopped with every `pgrep` failing and each lookup of the CLI ending with `fail` for its first 8 s: the
+    /// stop holds until a lookup answers and the CLI is killed by its id, and no longer.
+    fn stop_with_failed_lookups(name: &str, fail: &str) {
+        let lines = format!(
+            "case \"$*\" in *\"ppid= -o stat=\"*)\n  now=$(date +%s)\n  [ -f \"$0.first\" ] || echo \"$now\" > \"$0.first\"\n  read -r first < \"$0.first\"\n  [ $((now - first)) -ge 8 ] || {fail} ;;\nesac"
+        );
+        let fakes = [("ps", lines.as_str())];
+        let look = Look {
+            before: "exit 3",
+            fakes: &fakes,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look(name, ALONE, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the stop didn't end while the CLI ran");
+        assert!(stop.ended, "the stop ended once the CLI was killed: {:?}", stop.waited);
+        assert!(
+            Duration::from_secs(8) <= stop.waited && stop.waited < Duration::from_secs(30),
+            "the CLI was killed once a lookup answered, not left to end on its own: {:?}",
+            stop.waited
+        );
+    }
+
+    // #363: a lookup of the CLI that hangs, here the heartbeat's first, 20 s in, for 15 s, while the first `pgrep`
+    // stalls for 45 s, holds only that try: the heartbeat goes on renewing the mark, so the wait doesn't end while the
+    // CLI runs, and the CLI is killed once the lookup answers.
+    #[test]
+    fn a_lookup_of_the_cli_that_hangs_doesn_t_keep_the_heartbeat_from_its_mark() {
+        let look = Look {
+            stall: "true",
+            stalls: 45,
+            fakes: &[(
+                "ps",
+                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.hung\" ] || { echo > \"$0.hung\"; sleep 15; } ;; esac",
+            )],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("hung-cli-lookup", STUBBORN, look);
+        assert!(stop.stalled.is_some(), "the first look stalled");
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(
+            !stop.cli_running,
+            "the wait didn't end while the CLI ran: {:?}",
+            stop.waited
+        );
+        assert!(
+            stop.waited >= Duration::from_secs(35),
+            "the mark was renewed through the hung lookup: {:?}",
+            stop.waited
+        );
+    }
+
+    // #363: a sign-in dropped without `close_console`, as Antigravity's dialog is when cancelled, ends its waiter at
+    // once. Its script folder stays while the script runs, so the watchdog, whose first look stalls here, still reads
+    // the CLI's id from it and kills the CLI by it; the script deletes the folder as it ends.
+    #[test]
+    fn a_dropped_sign_in_s_folder_stays_until_its_script_has_stopped_the_cli() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("dropped");
+        let tools = folder("dropped-tools");
+        let real = ["/usr/bin/pgrep", "/bin/pgrep"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("pgrep is installed");
+        let pgrep = tools.join("pgrep");
+        std::fs::write(
+            &pgrep,
+            format!(
+                "#!/bin/sh\n[ -f \"$0.stalled\" ] || {{ echo $$ > \"$0.stalled.tmp\" && mv \"$0.stalled.tmp\" \"$0.stalled\"; exec sleep 90; }}\nexec {real} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut waiter = Command::new("sleep").arg("60").spawn().unwrap();
+        std::fs::write(dir.join("waiter"), waiter.id().to_string()).unwrap();
+        let mut command = Command::new(STUBBORN[0]);
+        command.args(&STUBBORN[1..]);
+        let path = dir.join("sign-in.command");
+        std::fs::write(&path, script(&command, &dir)).unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("STARTED", tools.join("cli.started"))
+            .spawn()
+            .unwrap();
+        let until = |done: &dyn Fn() -> bool, limit: Duration| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done()
+        };
+        let written = until(&|| dir.join("cli").exists(), Duration::from_secs(10));
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_start = start_of(&cli);
+        // Dropped: the waiter ends, then `Contained` leaves the folder.
+        let _ = waiter.kill();
+        let _ = waiter.wait();
+        super::terminal::leave(&dir);
+        let kept = dir.exists();
+        let marker = tools.join("pgrep.stalled");
+        let stalled_seen = until(&|| marker.exists(), Duration::from_secs(5));
+        let stalled = std::fs::read_to_string(&marker).unwrap_or_default().trim().to_owned();
+        let stalled_start = start_of(&stalled);
+        let stopped = until(&|| !runs(&cli), Duration::from_secs(45));
+        if !stopped && !cli_start.is_empty() && start_of(&cli) == cli_start {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        // The stalled look ends, so the script can.
+        if !stalled_start.is_empty() && runs(&stalled) && start_of(&stalled) == stalled_start {
+            let _ = Command::new("kill").args(["-KILL", &stalled]).status();
+        }
+        let gone = until(&|| !dir.exists(), Duration::from_secs(20));
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(written && !cli.is_empty(), "the CLI wrote its id");
+        assert!(stalled_seen, "the watchdog's first look stalled");
+        assert!(kept, "the folder stayed for the running script");
+        assert!(stopped, "the CLI was stopped by its id");
+        assert!(gone, "the script deleted the folder as it ended");
+    }
+
+    // #363: a folder whose script never started, or has ended, goes at once; a script started after that runs nothing.
+    #[test]
+    fn a_dropped_sign_in_s_folder_goes_when_no_script_runs_in_it() {
+        let unstarted = folder("dropped-unstarted");
+        let path = unstarted.join("sign-in.command");
+        let ran = unstarted.join("ran");
+        let mut command = Command::new("touch");
+        command.arg(&ran);
+        std::fs::write(&path, script(&command, &unstarted)).unwrap();
+        let script_text = std::fs::read(&path).unwrap();
+        super::terminal::leave(&unstarted);
+        let unstarted_gone = !unstarted.exists();
+        // The terminal starts the script only now, from a copy, as the folder is gone.
+        std::fs::create_dir(&unstarted).unwrap();
+        std::fs::create_dir(unstarted.join("claim")).unwrap();
+        std::fs::write(&path, &script_text).unwrap();
+        let status = run_script(&path).status().unwrap();
+        let ran_anyway = ran.exists();
+        let _ = std::fs::remove_dir_all(&unstarted);
+        let ended = folder("dropped-ended");
+        std::fs::create_dir(ended.join("claim")).unwrap();
+        std::fs::write(ended.join("ended"), "").unwrap();
+        super::terminal::leave(&ended);
+        let ended_gone = !ended.exists();
+        let _ = std::fs::remove_dir_all(&ended);
+        assert!(unstarted_gone, "a folder no script claimed goes");
+        assert!(
+            !status.success() && !ran_anyway,
+            "a script whose folder was given up runs nothing"
+        );
+        assert!(ended_gone, "a folder whose script ended goes");
+    }
+
+    // SFL round 1 on #365: the check that the settle is still the script's can fail as the kill is due, here every
+    // `ps` of one process's parent between the terminate signal and the kill. That isn't the kill done: the CLI is
+    // killed by its id instead, and the stop ends.
+    #[test]
+    fn a_failed_check_before_the_kill_doesn_t_count_as_the_kill() {
+        let look = Look {
+            fakes: &[(
+                "ps",
+                "case \"$*\" in \"-o ppid= -p \"*) [ -d \"${KILLED%.killed}.term\" ] && [ ! -f \"$KILLED\" ] && exit 2 ;; esac",
+            )],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("failed-kill-check", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.ended, "the stop ended: {:?}", stop.waited);
+        assert!(
+            stop.waited < Duration::from_secs(20),
+            "the kill went out at once, not left to the CLI's own end: {:?}",
+            stop.waited
+        );
+    }
+
+    // SFL round 1 on #365: with `pgrep` failing, the settle sends the terminate signal by the CLI's id, and its lookup
+    // hangs, here for 50 s. That holds no one else up: the heartbeat, 20 s in, sends it by the id itself and kills the
+    // CLI 5 s later, so the wait ends long before the settle's lookup answers.
+    #[test]
+    fn a_settle_stuck_sending_the_terminate_signal_doesn_t_hold_the_heartbeat() {
+        let look = Look {
+            before: "exit 3",
+            fakes: &[(
+                "ps",
+                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.hung\" ] || { echo > \"$0.hung\"; exec sleep 50; } ;; esac",
+            )],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("stuck-terminate", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(
+            stop.waited < Duration::from_secs(40),
+            "the heartbeat killed the CLI while the try was stuck: {:?}",
+            stop.waited
+        );
+        // SFL round 4 on #365: the stuck try runs beside the settle, which goes on and ends the stop itself.
+        assert!(stop.ended, "the settle wasn't held by its try: {:?}", stop.waited);
+    }
+
+    // Codex on #365: the kill comes 3 s after the terminate signal went out, however late in the settle's first wait
+    // that was. Here the terminate try's claim on the signal takes 2.8 s, so the signal goes out near the end of the 3 s
+    // wait, and the kill still waits its 3 s from there.
+    #[test]
+    fn the_kill_waits_its_time_after_a_terminate_signal_that_went_late() {
+        let look = Look {
+            fakes: &[("mkdir", "case \"$last\" in *.term) sleep 2.8 ;; esac")],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("late-terminate-grace", GRACEFUL, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        let grace = stop.grace.expect("the terminate signal came, then the kill");
+        assert!(
+            grace >= 2.5,
+            "the CLI had its time after the terminate signal: {grace:.2} s"
+        );
+    }
+
+    // SFL round 5 on #365: tries that never start don't count as terminate signals sent. Here `pgrep` fails and the
+    // settle's first try is stuck 8 s in its lookup of the CLI, then fails; the next try sends the terminate signal, and
+    // only then is the kill due.
+    #[test]
+    fn a_terminate_signal_isn_t_given_up_for_tries_that_never_started() {
+        let lines = format!(
+            "case \"$*\" in *\"ppid= -o stat=\"*)\n{FROM_A_TRY}if [ \"$b\" = \"$g\" ] && [ ! -f \"$0.slow\" ]; then echo > \"$0.slow\"; sleep 8; exit 2; fi ;; esac"
+        );
+        let fakes = [("ps", lines.as_str())];
+        let look = Look {
+            before: "exit 3",
+            fakes: &fakes,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("unstarted-terms", COUNTING, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.terms >= 1, "the terminate signal went out before the kill");
+    }
+
+    // SFL round 5 on #365: with no lock to be had for the settle's tries (every `touch` of `mark.finishing` failing),
+    // a try still runs beside the settle, not in it. Its check that the settle is still the script's hangs here, once
+    // the terminate signal went out, and CodexBar is gone: the settle goes on, kills the CLI with another try and quits,
+    // stopping the stuck one with what it runs. Every lookup of the CLI by its id fails, so only the settle's sweep can
+    // kill it and the heartbeat can't end the stop first, however slow the machine.
+    #[test]
+    fn a_settle_without_a_lock_for_its_tries_is_held_by_none_of_them() {
+        let lines = format!(
+            "case \"$*\" in *\"ppid= -o stat=\"*) exit 2 ;; \"-o ppid= -p \"*)\n{FROM_A_TRY}x=$(\"$R\" -o ppid= -p \"$last\" | tr -d \" \"); if [ \"$x\" = \"$g\" ] && [ -d \"${{KILLED%.killed}}.term\" ] && [ ! -f \"$0.hung\" ]; then echo $$ > \"$0.hung\"; exec sleep 60; fi ;; esac"
+        );
+        let fakes = [
+            ("touch", "case \"$last\" in *.finishing) exit 1 ;; esac"),
+            ("ps", lines.as_str()),
+        ];
+        let look = Look {
+            fakes: &fakes,
+            app_gone: true,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("lockless-tries", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.ended, "the settle quit: {:?}", stop.waited);
+        assert!(
+            stop.waited < Duration::from_secs(30),
+            "held by no try, not by the stuck one's 60 s: {:?}",
+            stop.waited
+        );
+        assert_eq!(
+            stop.hung,
+            Some(false),
+            "a try's lookup was stuck, and was stopped with the settle"
+        );
+    }
+
+    // SFL round 4 on #365: a claim on the terminate signal that can't be made, here every `mkdir` of `mark.term`
+    // failing, isn't taken for another sender's: the CLI still gets the signal, and the kill follows.
+    #[test]
+    fn a_terminate_signal_that_can_t_be_claimed_still_goes_out_and_the_kill_follows() {
+        let look = Look {
+            fakes: &[("mkdir", "case \"$last\" in *.term) exit 1 ;; esac")],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("unclaimable-terminate", COUNTING, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(stop.terms >= 1, "the terminate signal went out");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(
+            stop.waited < Duration::from_secs(30),
+            "the kill followed: {:?}",
+            stop.waited
+        );
+    }
+
+    // SFL round 4 on #365: a lookup whose answer can't be written leaves the last answer in its file. That stale
+    // answer, here one naming the script as the parent of an id now another process's, signals nothing. The stand-in
+    // writes it, read-only, and the CLI's id is a process of the test's own, with `pgrep` failing.
+    #[test]
+    fn a_stale_answer_to_a_lookup_signals_nothing() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("stale-answer");
+        let tools = folder("stale-answer-tools");
+        let pgrep = tools.join("pgrep");
+        std::fs::write(&pgrep, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        std::fs::write(dir.join("cli"), other.id().to_string()).unwrap();
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "for rows in row row.last row.try; do echo \"$$ S\" > \"$DIR/stopping.$rows\"; chmod 444 \"$DIR/stopping.$rows\"; done\n/bin/sh -c \"$SETTLE\" sh $$ - \"$DIR/stopping\" ''\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("DIR", &dir)
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let settled = dir.join("settled").exists();
+        let spared = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = shell.wait();
+        for rows in ["stopping.row", "stopping.row.last", "stopping.row.try"] {
+            let _ = std::fs::set_permissions(dir.join(rows), std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(settled, "the settle ended");
+        assert!(spared, "the other process wasn't signalled");
+    }
+
+    // SFL round 2 on #365: the settle and the heartbeat can both be about to send the terminate signal, here the
+    // settle's sweep 18 s in, its first look stalled, with each claim on it (`mark.term`) slowed by 10 s, as the
+    // heartbeat's try comes due. Only one of them sends it: the one whose claim, made once its own lookup has answered,
+    // goes through.
+    #[test]
+    fn a_settle_and_a_heartbeat_due_together_send_the_terminate_signal_once() {
+        let look = Look {
+            stall: "true",
+            stalls: 18,
+            fakes: &[("mkdir", "case \"$last\" in *.term) sleep 10 ;; esac")],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("terminate-race", COUNTING, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert_eq!(stop.terms, 1, "one terminate signal");
+    }
+
+    // SFL round 2 on #365: CodexBar is gone, and the terminate signal goes out only after the first 3 s, `pgrep` and
+    // the CLI's first lookup failing. The settle doesn't quit before the kill that follows it.
+    #[test]
+    fn a_late_terminate_signal_is_followed_by_the_kill_after_codexbar_is_gone() {
+        let look = Look {
+            before: "exit 3",
+            fakes: &[(
+                "ps",
+                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.failed\" ] || { echo > \"$0.failed\"; exit 2; } ;; esac",
+            )],
+            app_gone: true,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("late-terminate-no-app", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed: {:?}", stop.waited);
+    }
+
+    // SFL round 2 on #365: a folder its script runs in, where `dropped` can't be written (here a folder of that name is
+    // in the way), stays as it is rather than going while the watchdog may still need the CLI's id from it.
+    #[test]
+    fn a_running_script_s_folder_stays_when_it_can_t_be_left_to_the_script() {
+        let dir = folder("undroppable");
+        std::fs::create_dir(dir.join("claim")).unwrap();
+        std::fs::create_dir(dir.join("dropped")).unwrap();
+        std::fs::write(dir.join("cli"), "123").unwrap();
+        let doomed = super::terminal::given_up(&dir);
+        let kept = dir.join("cli").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(doomed, None, "nothing to delete");
+        assert!(kept, "the CLI's id stays");
+    }
+
+    /// `<dir>.gone-<name>`, made and filled, so the folder can't be moved there.
+    fn taken_aside(dir: &Path, name: &str) -> std::path::PathBuf {
+        let mut taken = dir.as_os_str().to_owned();
+        taken.push(format!(".gone-{name}"));
+        let taken = std::path::PathBuf::from(taken);
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("other"), "").unwrap();
+        taken
+    }
+
+    // SFL rounds 2 and 3 on #365: a folder given up whose first aside name is taken is moved aside under the next,
+    // never deleted where a script could claim it again.
+    #[test]
+    fn a_given_up_folder_is_moved_aside_under_the_next_name_when_one_is_taken() {
+        let dir = folder("aside-taken");
+        let taken = taken_aside(&dir, "a");
+        let doomed = super::terminal::given_up_naming(&dir, [Some("a".to_owned()), Some("b".to_owned())]);
+        let moved = !dir.exists();
+        if let Some(doomed) = &doomed {
+            let _ = std::fs::remove_dir_all(doomed);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&taken);
+        let mut next = dir.as_os_str().to_owned();
+        next.push(".gone-b");
+        assert!(moved, "the folder was moved aside");
+        assert_eq!(doomed, Some(std::path::PathBuf::from(next)), "under the next name");
+    }
+
+    // SFL rounds 2 and 3 on #365: with every aside name taken, a folder claimed to be given up stays where it is,
+    // claimed, so no script runs in it; an ended script's folder is deleted where it is.
+    #[test]
+    fn a_folder_that_can_t_be_moved_aside_is_deleted_in_place_only_once_its_script_ended() {
+        let claimed = folder("aside-none-claimed");
+        let taken = taken_aside(&claimed, "a");
+        let doomed = super::terminal::given_up_naming(&claimed, [Some("a".to_owned())]);
+        let stays = claimed.join("claim").is_dir();
+        let _ = std::fs::remove_dir_all(&claimed);
+        let _ = std::fs::remove_dir_all(&taken);
+        let ended = folder("aside-none-ended");
+        std::fs::write(ended.join("ended"), "").unwrap();
+        let ended_taken = taken_aside(&ended, "a");
+        let ended_doomed = super::terminal::given_up_naming(&ended, [Some("a".to_owned()), None]);
+        let _ = std::fs::remove_dir_all(&ended);
+        let _ = std::fs::remove_dir_all(&ended_taken);
+        assert_eq!(doomed, None, "nothing to delete");
+        assert!(stays, "it stays, claimed");
+        assert_eq!(ended_doomed, Some(ended.clone()), "deleted where it is");
+    }
+
+    // SFL round 3 on #365: what says the terminate signal went out is the claim itself, so a write after it that fails,
+    // here any `touch` of `mark.termed` as the previous head made, can't leave the kill waiting.
+    #[test]
+    fn a_terminate_signal_counts_as_sent_though_a_later_write_fails() {
+        let look = Look {
+            fakes: &[("touch", "case \"$last\" in *.termed) exit 1 ;; esac")],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("unwritten-termed", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.ended, "the stop ended: {:?}", stop.waited);
+        assert!(
+            stop.waited < Duration::from_secs(20),
+            "the kill followed the terminate signal: {:?}",
+            stop.waited
+        );
+    }
+
+    // SFL round 3 on #365: a heartbeat try stuck in its lookup, here the first lookup of the CLI, 20 s in, for 60 s,
+    // while the first `pgrep` stalls 25 s, isn't taken for something the CLI started: once the settle has killed the
+    // CLI, the stop ends.
+    #[test]
+    fn a_heartbeat_try_stuck_in_its_lookup_isn_t_waited_for() {
+        let look = Look {
+            stall: "true",
+            stalls: 25,
+            fakes: &[(
+                "ps",
+                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.hung\" ] || { echo > \"$0.hung\"; exec sleep 60; } ;; esac",
+            )],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("stuck-try", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.ended, "the stop ended: {:?}", stop.waited);
+        assert!(
+            stop.waited < Duration::from_secs(50),
+            "the stuck try held nothing: {:?}",
+            stop.waited
+        );
+    }
+
+    // SFL round 3 on #365: CodexBar is gone, the terminate signal went late, and every lookup of the CLI after it never
+    // answers: the settle's last kill try is stuck, but the settle still quits within its 10 s, so its heartbeat stops
+    // and the wait ends, the CLI left running as nothing can tell it is still the CLI.
+    #[test]
+    fn a_settle_s_last_kill_try_stuck_in_a_lookup_still_lets_it_quit() {
+        let look = Look {
+            before: "exit 3",
+            fakes: &[(
+                "ps",
+                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.failed\" ] || { echo > \"$0.failed\"; exit 2; }; [ ! -d \"${KILLED%.killed}.term\" ] || exec sleep 60 ;; esac",
+            )],
+            app_gone: true,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("stuck-finish", STUBBORN, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(
+            stop.waited < Duration::from_secs(40),
+            "the settle quit though its kill try was stuck: {:?}",
+            stop.waited
+        );
+    }
+
+    // Codex on #365: the hang-up trap's settle (`-`) kills the CLI however late the terminate signal went. Here `pgrep`
+    // fails and the first lookup of the CLI fails too, so the terminate signal goes out only after the 3 s, and the kill
+    // is due 3 s after that, past the one try the settle used to make before it quit. The trap runs once the script's
+    // foreground CLI has ended, so a stand-in runs the settle as the trap does, with a CLI of its own still running.
+    #[test]
+    fn a_hang_up_settle_kills_a_cli_whose_terminate_signal_went_late() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("hang-up-settle");
+        let tools = folder("hang-up-settle-tools");
+        let real = |tool: &str| {
+            [format!("/usr/bin/{tool}"), format!("/bin/{tool}")]
+                .into_iter()
+                .find(|path| Path::new(path).exists())
+                .expect("installed")
+        };
+        let fake = |tool: &str, body: String| {
+            let path = tools.join(tool);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        fake("pgrep", "#!/bin/sh\nexit 3\n".to_owned());
+        fake(
+            "ps",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.failed\" ] || {{ echo > \"$0.failed\"; exit 2; }} ;; esac\nexec {} \"$@\"\n",
+                real("ps")
+            ),
+        );
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ - \"$DIR/stopping\" ''\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("DIR", &dir)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let settled = dir.join("settled").exists();
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_start = start_of(&cli);
+        let cli_running = !cli.is_empty() && runs(&cli);
+        let termed = dir.join("stopping.term").exists();
+        if cli_running && !cli_start.is_empty() {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(settled, "the settle ended");
+        assert!(termed, "the terminate signal went out");
+        assert!(!cli_running, "the settle killed the CLI before it quit");
+    }
+
+    // Codex on #365: a settle that quits while its heartbeat's try is stuck in a lookup, here the try's first lookup of
+    // the CLI, which never answers, stops that lookup too and leaves no lock behind, so a settle that follows on the
+    // same mark, as the interrupt trap's does, still makes its tries. The first `pgrep` stalls 30 s, so the heartbeat's
+    // try comes due before the settle kills the CLI and quits.
+    #[test]
+    fn a_settle_that_quits_leaves_no_stuck_try_or_lock_behind() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("quit-stuck-try");
+        let tools = folder("quit-stuck-try-tools");
+        let real = |tool: &str| {
+            [format!("/usr/bin/{tool}"), format!("/bin/{tool}")]
+                .into_iter()
+                .find(|path| Path::new(path).exists())
+                .expect("installed")
+        };
+        let fake = |tool: &str, body: String| {
+            let path = tools.join(tool);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        fake(
+            "pgrep",
+            format!(
+                "#!/bin/sh\n[ -f \"$0.stalled\" ] || {{ echo > \"$0.stalled\"; exec sleep 30; }}\nexec {} \"$@\"\n",
+                real("pgrep")
+            ),
+        );
+        fake(
+            "ps",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.hung\" ] || {{ echo $$ > \"$0.hung.tmp\" && mv \"$0.hung.tmp\" \"$0.hung\"; exec sleep 120; }} ;; esac\nexec {} \"$@\"\n",
+                real("ps")
+            ),
+        );
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" ''\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("DIR", &dir)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let settled = dir.join("settled").exists();
+        let hung = std::fs::read_to_string(tools.join("ps.hung"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let hung_start = start_of(&hung);
+        std::thread::sleep(Duration::from_millis(300));
+        let lookup_runs = !hung.is_empty() && runs(&hung);
+        let locked = dir.join("stopping.trying").exists();
+        if lookup_runs && !hung_start.is_empty() && start_of(&hung) == hung_start {
+            let _ = Command::new("kill").args(["-KILL", &hung]).status();
+        }
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_start = start_of(&cli);
+        if !cli.is_empty() && runs(&cli) && !cli_start.is_empty() {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(settled, "the settle quit");
+        assert!(!hung.is_empty(), "the heartbeat's try got stuck in its lookup");
+        assert!(!lookup_runs, "the stuck lookup was stopped with the settle");
+        assert!(!locked, "no lock was left for the next settle");
+    }
+
+    // Codex on #365: once the CLI is killed and something it started still runs, the terminal says so and Return ends
+    // the wait. The lookups the stop makes meanwhile keep their answers to themselves, so they can't take the place of
+    // the note that it was said. A stand-in runs the settle as the trap does in a pseudoterminal (`script`), with a
+    // helper the CLI's kill leaves running.
+    #[test]
+    fn a_stop_waiting_on_what_the_cli_started_says_so_and_ends_on_return() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = folder("return-ends-wait");
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "( trap '' TERM; sh -c 'echo $$ > \"$DIR/helper\"; exec sleep 60'; : ) &\nperl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" ''\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut terminal = if cfg!(target_os = "macos") {
+            let mut command = Command::new("script");
+            command.args(["-q", "/dev/null", "sh"]).arg(&path);
+            command
+        } else {
+            let mut command = Command::new("script");
+            command.args(["-qfec", &format!("sh '{}'", path.display()), "/dev/null"]);
+            command
+        };
+        let mut shell = terminal
+            .env("DIR", &dir)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = shell.stdout.take().unwrap();
+        let (sender, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 256];
+            while let Ok(read) = output.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&chunk[..read]);
+                if String::from_utf8_lossy(&seen).contains("Press Return") {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        let prompted = said.recv_timeout(Duration::from_secs(30)).is_ok();
+        let mut input = shell.stdin.take().unwrap();
+        let _ = input.write_all(b"\n");
+        let _ = input.flush();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = dir.join("settled").exists();
+        for name in ["helper", "cli"] {
+            let id = std::fs::read_to_string(dir.join(name))
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if !id.is_empty() && runs(&id) {
+                let _ = Command::new("kill").args(["-KILL", &id]).status();
+            }
+        }
+        drop(input);
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(prompted, "the terminal said the stop waits for what the CLI started");
+        assert!(ended, "Return ended the wait");
+    }
+
+    // SFL round 1 on #365: a folder given up is moved aside before anything in it is deleted, so a script the terminal
+    // starts meanwhile can't claim it again once its `claim` is deleted.
+    #[test]
+    fn a_given_up_folder_is_moved_aside_before_it_is_deleted() {
+        let dir = folder("given-up");
+        std::fs::write(dir.join("sign-in.command"), "").unwrap();
+        let doomed = super::terminal::given_up(&dir).expect("no script had claimed it");
+        let moved = !dir.exists();
+        let claimable = std::fs::create_dir(dir.join("claim")).is_ok();
+        let _ = std::fs::remove_dir_all(&doomed);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(moved, "the folder was moved aside first");
+        assert!(!claimable, "nothing could claim it again");
+    }
+
+    // SFL round 1 on #365: a script that can't enter the CLI's working folder reports a failed sign-in and ends as any
+    // script does, so a folder left to it still goes.
+    #[test]
+    fn a_script_that_can_t_enter_its_working_folder_reports_a_failure_and_ends() {
+        let dir = folder("no-working-folder");
+        let mut waiter = Command::new("sleep").arg("30").spawn().unwrap();
+        std::fs::write(dir.join("waiter"), waiter.id().to_string()).unwrap();
+        let mut command = Command::new("true");
+        command.current_dir(dir.join("missing"));
+        let path = dir.join("script.sh");
+        std::fs::write(&path, script(&command, &dir)).unwrap();
+        let status = run_script(&path).status().unwrap();
+        let published = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
+        let ended = dir.join("ended").exists();
+        let _ = waiter.kill();
+        let _ = waiter.wait();
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!status.success(), "the script failed");
+        assert_eq!(published.trim(), "1", "the failure was published");
+        assert!(ended, "the script ended as any does");
     }
 
     /// Runs the script's `calm` against `watchdog`, a process of the test's own, with `ps` answering as `ps` says, and
@@ -1899,6 +2986,68 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         assert!(started.elapsed() < Duration::from_secs(10), "the 30 s CLI was stopped");
         assert_ne!(std::fs::read_to_string(dir.join("status")).unwrap().trim(), "0");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Codex on #365: the script folder goes after the settle has read the CLI's id, here during its first look, which
+    // fails as every `pgrep` does. A lookup of the CLI can't write its answer in the folder then, and is read as `ps`
+    // answers it, so the CLI, which ignores the terminate signal, is still killed by its id.
+    #[test]
+    fn a_cli_is_killed_by_its_id_though_its_folder_went_during_the_stop() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("folder-gone-late");
+        let holder = folder("folder-gone-late-script");
+        let tools = folder("folder-gone-late-tools");
+        let pgrep = tools.join("pgrep");
+        std::fs::write(
+            &pgrep,
+            "#!/bin/sh\n[ -f \"$0.stalled\" ] || { echo > \"$0.stalled\"; sleep 3; }\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut waiter = Command::new("sleep").arg("60").spawn().unwrap();
+        std::fs::write(dir.join("waiter"), waiter.id().to_string()).unwrap();
+        let started_file = holder.join("started");
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"trap '' TERM; echo > "$STARTED"; exec sleep 60"#])
+            .env("STARTED", &started_file);
+        let path = holder.join("script.sh");
+        std::fs::write(&path, script(&command, &dir)).unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .spawn()
+            .unwrap();
+        let until = |done: &dyn Fn() -> bool, limit: Duration| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done()
+        };
+        let ran = until(
+            &|| started_file.exists() && dir.join("cli").exists(),
+            Duration::from_secs(10),
+        );
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_start = start_of(&cli);
+        let _ = waiter.kill();
+        let _ = waiter.wait();
+        // The settle has read the CLI's id once its first look has begun.
+        let looking = until(&|| tools.join("pgrep.stalled").exists(), Duration::from_secs(10));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stopped = until(&|| !runs(&cli), Duration::from_secs(25));
+        if !stopped && !cli_start.is_empty() && start_of(&cli) == cli_start {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&holder);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(ran && !cli.is_empty(), "the CLI ran and wrote its id");
+        assert!(looking, "the settle began its first look");
+        assert!(stopped, "the CLI was killed by its id");
     }
 
     // SFL rounds 3 and 4 on #347: a Settings sign-in that is cancelled deletes the script folder once its waiter has
