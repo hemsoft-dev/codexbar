@@ -407,7 +407,8 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// a wrapper leaves on its way out is listed first, with the script's other children, the CLI among them; by its id
     /// only when that `pgrep`, or the check that the settle is still the script's, failed (SFL round 1 on #365). If no
     /// terminate signal went in 20 s, the first look is taken as stuck and the helper sends it by the id. The CLI is
-    /// killed 3 s after the terminate signal by the settle, 5 s after it by the helper, and never before it: until it
+    /// killed 3 s after the terminate signal by the settle, timed from the first of its tries that saw the signal had
+    /// gone out, as it goes out beside the settle (Codex on #365), 5 s after it by the helper, and never before it: until it
     /// went out, the settle sends it again instead. The helper tries again each half second until the id is out (SFL
     /// round 4 on #361). Each try runs beside the helper, one at a time (`mark.trying`), its id kept (`mark.worker`) so
     /// that what it runs isn't taken for what the CLI started, and it is stopped with the helper (SFL round 3 on #365),
@@ -688,13 +689,15 @@ kill_cli
 note
 keep
 tries=0
+term_try=
 while [ \"$tries\" -lt 30 ]; do
   touch \"$3\" 2>/dev/null
+  [ -n \"$term_try\" ] || [ ! -d \"$3.term\" ] || term_try=$tries
   settled && quit
   sleep 0.1
   tries=$((tries + 1))
 done
-[ ! -d \"$3.term\" ] || due=0
+[ -z \"$term_try\" ] || due=$(((term_try + 4) / 5))
 kill_cli
 [ \"$2\" != - ] || finish
 told=
@@ -1558,6 +1561,8 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         beating: Option<bool>,
         /// For a lookup a fake `ps` left stuck, writing its id to `ps.hung`: whether it still ran as the wait ended.
         hung: Option<bool>,
+        /// Seconds from the terminate signal reaching the CLI (`GRACEFUL` notes it) to the kill's mark, if both came.
+        grace: Option<f64>,
     }
 
     /// The fake tools a stopped sign-in's script runs with (`stop_with_stalled_look`).
@@ -1672,6 +1677,15 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         });
         let terms = lines(&dir.join("cli.started.terms"));
         let ended = dir.join("ended").exists();
+        let termed_at = std::fs::read_to_string(dir.join("cli.started.termat"))
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok());
+        let killed_at = std::fs::metadata(dir.join("stopping.killed"))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|at| at.as_secs_f64());
+        let grace = termed_at.zip(killed_at).map(|(termed, killed)| killed - termed);
         // A lookup a fake `ps` left stuck, if it wrote its id: whether it outlived the stop.
         let hung = std::fs::read_to_string(tools.join("ps.hung"))
             .unwrap_or_default()
@@ -1709,6 +1723,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             terms,
             beating,
             hung: (!hung.is_empty()).then_some(hung_running),
+            grace,
         }
     }
 
@@ -1722,6 +1737,14 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         "perl",
         "-e",
         r#"open(my $f, '>', $ENV{STARTED}); $SIG{TERM} = sub { open(my $t, '>>', "$ENV{STARTED}.terms") or return; print $t "t\n"; close $t }; sleep 1 for 1 .. 120"#,
+    ];
+
+    /// A CLI that notes when the terminate signal reached it (`Stalled::grace`) and goes on, so the watchdog kills it;
+    /// it ends on its own after 120 s.
+    const GRACEFUL: &[&str] = &[
+        "perl",
+        "-e",
+        r#"use Time::HiRes; open(my $f, '>', $ENV{STARTED}); $SIG{TERM} = sub { open(my $t, '>', "$ENV{STARTED}.termat") or return; printf $t "%.3f\n", Time::HiRes::time(); close $t }; sleep 1 for 1 .. 120"#,
     ];
 
     /// A fake `sleep` that notes each half-second nap (`Stalled::beating`).
@@ -2105,6 +2128,25 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         );
         // SFL round 4 on #365: the stuck try runs beside the settle, which goes on and ends the stop itself.
         assert!(stop.ended, "the settle wasn't held by its try: {:?}", stop.waited);
+    }
+
+    // Codex on #365: the kill comes 3 s after the terminate signal went out, however late in the settle's first wait
+    // that was. Here the terminate try's claim on the signal takes 2.8 s, so the signal goes out near the end of the 3 s
+    // wait, and the kill still waits its 3 s from there.
+    #[test]
+    fn the_kill_waits_its_time_after_a_terminate_signal_that_went_late() {
+        let look = Look {
+            fakes: &[("mkdir", "case \"$last\" in *.term) sleep 2.8 ;; esac")],
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("late-terminate-grace", GRACEFUL, look);
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        let grace = stop.grace.expect("the terminate signal came, then the kill");
+        assert!(
+            grace >= 2.5,
+            "the CLI had its time after the terminate signal: {grace:.2} s"
+        );
     }
 
     // SFL round 5 on #365: tries that never start don't count as terminate signals sent. Here `pgrep` fails and the
