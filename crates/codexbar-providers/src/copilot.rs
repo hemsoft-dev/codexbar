@@ -52,7 +52,17 @@ pub const NO_SEAT_NOTE: &str = "No Copilot seat on this account.";
 /// sentences, not removed wherever they occur, so an organization named "AI" or "credits" can't take them away (Codex
 /// on #351).
 pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> {
-    let mut rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
+    let rest = message.strip_prefix(NO_SEAT_NOTE)?.trim_start();
+    // A note naming no one left out only names too long to check (#362): it holds while such a name is billed, and
+    // not once that billing is gone (SFL round 1 on #364).
+    if rest.is_empty() {
+        return Some(orgs.iter().any(|org| org.len() > LONGEST_NAME));
+    }
+    Some(sentences_name_only(rest, orgs))
+}
+
+/// Whether each of a seatless note's sentences after `NO_SEAT_NOTE` (`rest`) lists only `orgs`.
+fn sentences_name_only(mut rest: &str, orgs: &[String]) -> bool {
     // Built once for the whole note, however many sentences it has (SFL round 3 on #360).
     let names = Names::new(orgs);
     while !rest.is_empty() {
@@ -61,20 +71,21 @@ pub fn seatless_note_names_only(message: &str, orgs: &[String]) -> Option<bool> 
             None => rest.split_once("'s AI credits couldn't be read with it."),
         };
         let Some((list, after)) = sentence else {
-            return Some(false);
+            return false;
         };
         if !joined_from(list.as_bytes(), &names) {
-            return Some(false);
+            return false;
         }
         rest = after.trim_start();
     }
-    Some(true)
+    true
 }
 
 /// The longest configured name a seatless note is checked against, in bytes: far beyond the 39 characters GitHub
 /// allows an organization's name, so every real one is checked. Reading no further than this from each place a name
-/// can start keeps the check linear, whatever names are configured (SFL round 2 on #360). A note naming a longer one
-/// counts as naming an organization not billed, so its row is read again with the next fetch.
+/// can start keeps the check linear, whatever names are configured (SFL round 2 on #360). A seatless note leaves a
+/// longer one out (#362), so a configured one doesn't make its own row go at a restart; a note naming one anyway counts
+/// as naming an organization not billed, so its row is read again with the next fetch.
 const LONGEST_NAME: usize = 255;
 
 /// The non-empty configured names up to `LONGEST_NAME`, each once whatever its capitalization, as a trie of their
@@ -1345,6 +1356,10 @@ impl<H: HttpClient, C: CommandRunner> UsageProvider for CopilotProvider<H, C> {
                     }
                     let seatless = error == (ProviderError::Unexpected { detail: NO_SEAT });
                     if seatless && !(shown.is_empty() && unread.is_empty()) {
+                        // A name too long for the note's check is left out of it (`LONGEST_NAME`), or a restart would
+                        // drop the row as naming an organization not billed (#362). Its own row says how it was read.
+                        shown.retain(|name| name.len() <= LONGEST_NAME);
+                        unread.retain(|name| name.len() <= LONGEST_NAME);
                         let mut message = NO_SEAT_NOTE.to_owned();
                         if !shown.is_empty() {
                             message.push_str(&format!(" It shows {}'s AI credits.", shown.join(" and ")));
@@ -2760,6 +2775,58 @@ mod tests {
             ["No Copilot seat on this account. acme-biz's AI credits couldn't be read with it."]
         );
         assert!(matches!(org_card(&outcomes), AccountOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn a_seatless_note_leaves_out_a_name_too_long_to_check_so_a_restart_keeps_its_row() {
+        // Settings take an organization of any length; one longer than the note's check reads (#362) must not make
+        // the restored row look as if it named an organization not billed.
+        let long = "x".repeat(LONGEST_NAME + 1);
+        let http = Routes::new(vec![("ai_credit/usage", HttpResponse::new(403, ""))]);
+        let provider = CopilotProvider::new(http, NoGh)
+            .without_cli()
+            .with_login("owner", "gho_refused")
+            .with_billing("owner", business(None))
+            .with_billing(
+                "owner",
+                OrgBilling {
+                    enterprise: None,
+                    organization: long.clone(),
+                    pool_total: None,
+                },
+            );
+        let outcomes = provider.fetch_outcomes(now()).unwrap();
+        let AccountOutcome::Fresh(user) = &outcomes[0] else {
+            panic!("user")
+        };
+        let configured = ["acme-biz".to_owned(), long.clone()];
+        assert_eq!(
+            user.messages(),
+            ["No Copilot seat on this account. acme-biz's AI credits couldn't be read with it."]
+        );
+        assert_eq!(seatless_note_names_only(&user.messages()[0], &configured), Some(true));
+        // The long name's own row still says it couldn't be read.
+        let own = org_account_id(&long);
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            AccountOutcome::Failed { account, .. } if *account == own
+        )));
+    }
+
+    #[test]
+    fn a_note_naming_no_one_holds_only_while_a_name_too_long_to_check_is_billed() {
+        // SFL round 1 on #364: with only a long name billed the note names no one; once that billing is gone, the
+        // restored row must count as stale.
+        let long = "x".repeat(LONGEST_NAME + 1);
+        assert_eq!(
+            seatless_note_names_only(NO_SEAT_NOTE, std::slice::from_ref(&long)),
+            Some(true)
+        );
+        assert_eq!(seatless_note_names_only(NO_SEAT_NOTE, &[]), Some(false));
+        assert_eq!(
+            seatless_note_names_only(NO_SEAT_NOTE, &["acme".to_owned()]),
+            Some(false)
+        );
     }
 
     #[test]

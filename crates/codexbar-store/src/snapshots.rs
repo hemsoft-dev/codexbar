@@ -124,6 +124,12 @@ fn document(accounts: &[AccountSnapshot], copilot: Option<(&[String], &[String])
 }
 
 fn save(dir: &Path, accounts: &[AccountSnapshot], copilot: Option<(&[String], &[String])>) -> io::Result<()> {
+    save_document(dir, &document(accounts, copilot))
+}
+
+/// Writes `doc`, a document `copilot_document` built, as `save_copilot_snapshots` would: a caller that built it to
+/// compare with what was last written doesn't build it again to write it (#362).
+pub fn save_document(dir: &Path, doc: &Value) -> io::Result<()> {
     let existing = saved_document(dir).and_then(|doc| doc.get("version").and_then(Value::as_u64));
     if existing.is_some_and(|version| version > VERSION) {
         return Err(io::Error::new(
@@ -131,8 +137,7 @@ fn save(dir: &Path, accounts: &[AccountSnapshot], copilot: Option<(&[String], &[
             "snapshots.json is from a newer CodexBar and was not changed",
         ));
     }
-    let doc = document(accounts, copilot);
-    let text = serde_json::to_string_pretty(&doc).map_err(io::Error::other)?;
+    let text = serde_json::to_string_pretty(doc).map_err(io::Error::other)?;
     std::fs::create_dir_all(dir)?;
     let path = dir.join(SNAPSHOTS_FILE);
     let tmp = path.with_extension("json.tmp");
@@ -1015,6 +1020,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_discovered(&dir.0), None, "a newer file isn't read");
+    }
+
+    #[test]
+    fn a_built_document_is_written_as_saving_its_snapshots_writes_it() {
+        // #362: the dashboard writes the document it compared, rather than building it again to save.
+        let dir = Dir::new("document");
+        let alice = AccountSnapshot::new(AccountId::new("copilot-alice"), Provider::Copilot, Vec::new(), now());
+        let ids = ["copilot-alice".to_owned()];
+        let doc = copilot_document(std::slice::from_ref(&alice), &ids, &[]);
+        save_document(&dir.0, &doc).unwrap();
+        let written = std::fs::read_to_string(dir.0.join(SNAPSHOTS_FILE)).unwrap();
+        assert_eq!(saved_document(&dir.0).as_ref(), Some(&doc));
+        assert_eq!(load_snapshots(&dir.0), std::slice::from_ref(&alice));
+        assert_eq!(load_discovered(&dir.0), Some(ids.to_vec()));
+        save_copilot_snapshots(&dir.0, std::slice::from_ref(&alice), &ids, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.0.join(SNAPSHOTS_FILE)).unwrap(), written);
+        // Nor does it overwrite a newer CodexBar's file.
+        std::fs::write(dir.0.join(SNAPSHOTS_FILE), r#"{ "version": 999, "accounts": [] }"#).unwrap();
+        assert!(save_document(&dir.0, &doc).is_err());
     }
 
     #[test]
