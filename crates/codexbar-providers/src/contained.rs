@@ -431,7 +431,9 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// lookup writes to a per-try file
     /// (`mark.row.try.<pid>.<n>`) rather than being read through `$(...)`, so the `ps` is the try's own child, not a
     /// subshell's, on macOS too, whose `sh` forks one for it. So does the settle's last kill try once its wait has ended
-    /// (`finish`): that wait takes no lookup of its own, so it always ends within its bound (SFL round 3 on #365). So a
+    /// (`finish`): its 36-tick limit bounds its scheduled 0.5 s sleeps (18 s) while any fallback parent check
+    /// (`parent_is`, 2 s) and teardown scan (`kids_of`, 1 s) are each individually bounded, so `finish` still ends
+    /// within a bounded time even when `ps` stalls (SFL round 3 on #365, #366). So a
     /// `ps` that never answers holds the try, not the mark (#363). The id is read as the settle starts (SFL round 5 on
     /// #361), and the folder stays until the script ends (`leave`, #363). It is signalled only while `ps` shows it as the
     /// script's child and not a zombie (`cli_runs`): the script is then alive and still waiting for it, so the id can't
@@ -468,16 +470,34 @@ asked() {
     answered=$?
   fi
 }
+done_job() { ! kill -0 \"$1\" 2>/dev/null; }
 script_dead() {
   ! kill -0 \"$script\" 2>/dev/null && return 0
-  case \"$(ps -o stat= -p \"$script\" 2>/dev/null)\" in *Z*) return 0 ;; esac
+  if [ -r \"/proc/$script/stat\" ]; then
+    sline=$(cat \"/proc/$script/stat\" 2>/dev/null)
+    set -- ${sline##*\") \"}
+    case \"${1:-}\" in Z*) return 0 ;; esac
+    return 1
+  fi
+  ( case \"$(exec ps -o stat= -p \"$script\" 2>/dev/null)\" in *Z*) exit 0 ;; *) exit 1 ;; esac ) 2>/dev/null &
+  spid_job=$!
+  st=0
+  while ! done_job \"$spid_job\" && [ \"$st\" -lt 10 ]; do
+    sleep 0.1
+    st=$((st + 1))
+  done
+  if done_job \"$spid_job\"; then
+    wait \"$spid_job\" 2>/dev/null
+    return $?
+  fi
+  pkill -KILL -P \"$spid_job\" 2>/dev/null
+  kill -KILL \"$spid_job\" 2>/dev/null
   return 1
 }
 mine() { asked ps -o ppid= -p $$; set -- $said; [ \"${1:-}\" = \"$script\" ]; }
 mine || { [ -f \"${3%/*}/dropped\" ] && script_dead && rm -rf \"${3%/*}\" 2>/dev/null; exit 0; }
 touch \"$3\" 2>/dev/null
 mark=$3
-done_job() { ! kill -0 \"$1\" 2>/dev/null; }
 stamp() {
   want=$2
   since=$3
@@ -523,7 +543,12 @@ running() {
   [ -z \"$2\" ] || [ \"$(stamp \"$1\")\" = \"$2\" ]
 }
 claim_term() {
-  if mkdir \"$mark.term\" 2>/dev/null; then return 0; fi
+  [ ! -f \"$mark.term.sent\" ] || return 1
+  if mkdir \"$mark.term\" 2>/dev/null; then
+    [ ! -f \"$mark.term.sent\" ] && return 0
+    rmdir \"$mark.term\" 2>/dev/null
+    return 1
+  fi
   [ ! -d \"$mark.term\" ] || return 1
   if ( set -C; : > \"$mark.term.sent\" ) 2>/dev/null; then return 0; fi
   [ ! -f \"$mark.term.sent\" ]
@@ -539,9 +564,9 @@ signal() {
     claim_term || ! known || spare=$cli
   fi
   for child in $kids; do
-    [ \"$child\" = \"$$\" ] || [ \"$child\" = \"$spare\" ] || { [ \"$1\" = TERM ] && [ -d \"$mark.term/hb\" ]; } || kill \"-$1\" \"$child\" 2>/dev/null
+    [ \"$child\" = \"$$\" ] || [ \"$child\" = \"$spare\" ] || { [ \"$1\" = TERM ] && [ -f \"$mark.term/hb\" ]; } || kill \"-$1\" \"$child\" 2>/dev/null
   done
-  [ \"$1\" != TERM ] || [ -n \"$spare\" ] || [ -d \"$mark.term/hb\" ] || mkdir \"$mark.term/sent\" 2>/dev/null
+  [ \"$1\" != TERM ] || [ -n \"$spare\" ] || [ -f \"$mark.term/hb\" ] || ( : > \"$mark.term/sent\" ) 2>/dev/null
   [ \"$found\" -le 1 ]
 }
 cli=
@@ -565,23 +590,26 @@ direct() {
     0)
       if [ \"$1\" = TERM ]; then
         if [ -n \"$hb_takeover\" ]; then
-          mkdir \"$mark.term/hb\" 2>/dev/null || return 0
-          [ ! -d \"$mark.term/sent\" ] || return 0
+          if ! ( set -C; : > \"$mark.term/hb\" ) 2>/dev/null; then
+            [ -f \"$mark.term/sent\" ] && return 0
+            return 1
+          fi
+          [ ! -f \"$mark.term/sent\" ] || return 0
         else
           claim_term || return 0
         fi
       fi
       kill \"-$1\" \"$cli\" 2>/dev/null || return 1
       if [ \"$1\" = TERM ]; then
-        mkdir \"$mark.term/sent\" 2>/dev/null
-        [ -z \"$hb_me\" ] || mkdir \"$mark.term/hb\" 2>/dev/null
+        ( : > \"$mark.term/sent\" ) 2>/dev/null
+        [ -z \"$hb_me\" ] || ( : > \"$mark.term/hb\" ) 2>/dev/null
       fi
       ;;
     1)
       if [ \"$1\" = TERM ]; then
         claim_term >/dev/null 2>&1
-        mkdir \"$mark.term/sent\" 2>/dev/null
-        [ -z \"$hb_me\" ] || mkdir \"$mark.term/hb\" 2>/dev/null
+        ( : > \"$mark.term/sent\" ) 2>/dev/null
+        [ -z \"$hb_me\" ] || ( : > \"$mark.term/hb\" ) 2>/dev/null
       fi
       ;;
     *) return 1 ;;
@@ -609,7 +637,7 @@ term_done() {
     fi
   done
   term_pids=$keep_tp
-  if [ -z \"$term_sent\" ] && { [ -d \"$mark.term/sent\" ] || [ -d \"$mark.term/hb\" ] || [ -f \"$mark.term.sent\" ] || { [ -d \"$mark.term\" ] && [ -z \"$term_pids\" ]; }; }; then
+  if [ -z \"$term_sent\" ] && { [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term/hb\" ] || [ -f \"$mark.term.sent\" ] || { [ -d \"$mark.term\" ] && [ -z \"$term_pids\" ]; }; }; then
     term_sent=1
   fi
   [ -n \"$term_sent\" ]
@@ -630,7 +658,7 @@ kill_cli() {
   if [ -f \"$mark.finishing\" ] || { [ \"$act\" = TERM ] && [ -n \"$term_pids\" ]; }; then
     held=$((held + 1))
     need=4
-    if [ \"$fin_act\" = TERM ] && [ -d \"$mark.term\" ] && [ ! -d \"$mark.term/sent\" ] && [ ! -d \"$mark.term/hb\" ]; then
+    if [ \"$fin_act\" = TERM ] && [ -d \"$mark.term\" ] && [ ! -f \"$mark.term/sent\" ] && [ ! -f \"$mark.term/hb\" ]; then
       need=12
     fi
     [ \"$held\" -ge \"$need\" ] || return 0
@@ -641,7 +669,7 @@ kill_cli() {
         term_sent=1
       fi
     fi
-    if [ \"$need\" = 12 ] && [ -z \"$term_sent\" ] && [ ! -d \"$mark.term/sent\" ] && [ ! -d \"$mark.term/hb\" ]; then
+    if [ \"$need\" = 12 ] && [ -z \"$term_sent\" ] && [ ! -f \"$mark.term/sent\" ] && [ ! -f \"$mark.term/hb\" ]; then
       rmdir \"$mark.term\" 2>/dev/null
     fi
     rm -f \"$mark.finishing\"
@@ -755,6 +783,7 @@ stop_tree() {
   kids_of \"$1\"
   subs=$kout
   for sub in $subs; do
+    parent_is \"$sub\" \"$1\" || continue
     kill -STOP \"$sub\" 2>/dev/null
     pkill -KILL -P \"$sub\" 2>/dev/null
     kill -KILL \"$sub\" 2>/dev/null
@@ -787,6 +816,7 @@ quit() {
     kids_of \"$beat\"
     bw=$kout
     for w in $bw; do
+      parent_is \"$w\" \"$beat\" || continue
       stop_tree \"$w\"
     done
     read -r worker 2>/dev/null < \"$mark.worker\"
@@ -831,9 +861,9 @@ quit() {
     [ \"$idle\" -lt 20 ] || break
     touch \"$mark\" 2>/dev/null
     if [ -z \"$termed\" ]; then
-      if [ -d \"$mark.term/sent\" ] || [ -f \"$mark.term.sent\" ]; then
+      if [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term.sent\" ]; then
         termed=$beats
-      elif [ -d \"$mark.term\" ] && [ ! -f \"$mark.finishing\" ]; then
+      elif [ -d \"$mark.term\" ] && [ ! -f \"$mark.finishing\" ] && [ -z \"$hb_worker\" ]; then
         termed=$beats
       fi
     fi
@@ -843,7 +873,7 @@ quit() {
       if [ -z \"$termed\" ] && [ -z \"$hb_term_sent\" ]; then
         if [ \"$beats\" -ge 40 ]; then
           act=TERM
-          if [ -d \"$mark.term\" ] && [ ! -d \"$mark.term/sent\" ]; then
+          if [ -d \"$mark.term\" ] && [ ! -f \"$mark.term/sent\" ]; then
             hb_takeover=1
           fi
         fi
@@ -3916,6 +3946,109 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             "the heartbeat ended the wait promptly: {:?}",
             stop.waited
         );
+    }
+
+    // #366 review (SFL R3 #6): when the heartbeat is the first sender and its `mkdir mark.term` creates the directory
+    // then stalls 6 s before returning to send `TERM`, the heartbeat does not start its `termed` countdown while its
+    // own worker is still running, so the CLI still gets at least 3 full seconds after `TERM`.
+    #[test]
+    fn the_heartbeat_gives_full_grace_after_its_own_delayed_claim() {
+        let marks = folder("hb-delayed-own-claim-marks");
+        let delayed = marks.join("delayed");
+        let real_mkdir = ["/bin/mkdir", "/usr/bin/mkdir"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("mkdir is installed");
+        let mkdir_lines = format!(
+            "case \"$last\" in *.term)\n  {real_mkdir} \"$@\"\n  rc=$?\n  echo > '{delayed}'\n  sleep 6\n  exit \"$rc\" ;;\nesac",
+            real_mkdir = real_mkdir,
+            delayed = delayed.display(),
+        );
+        let fakes = [("mkdir", mkdir_lines.as_str())];
+        let look = Look {
+            stall: "true",
+            stalls: 75,
+            fakes: &fakes,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("hb-delayed-own-claim", GRACEFUL, look);
+        let fired = delayed.exists();
+        let _ = std::fs::remove_dir_all(&marks);
+        assert!(stop.stalled.is_some(), "the first look stalled so the heartbeat acted");
+        assert!(fired, "the heartbeat's mkdir paused 6 s after creating mark.term");
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the heartbeat killed the CLI");
+        let grace = stop.grace.expect("the heartbeat delivered TERM before KILL");
+        assert!(
+            grace >= 3.0,
+            "the CLI kept its full grace period after the heartbeat's delayed claim: {grace:.2} s"
+        );
+    }
+
+    // #366 review (SFL R3 #2): when `dropped` exists while the script is alive, a stalled `ps -o stat= -p` cannot
+    // hang `quit` (Linux reads `/proc/$script/stat`; macOS bounds `ps` to 1 s and kills it).
+    #[test]
+    fn quit_bounds_a_stalled_script_dead_check() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("quit-stalled-script-dead");
+        let tools = folder("quit-stalled-script-dead-tools");
+        let real_ps = ["/usr/bin/ps", "/bin/ps"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("ps is installed");
+        std::fs::write(dir.join("dropped"), "").unwrap();
+        let fake_ps = tools.join("ps");
+        std::fs::write(
+            &fake_ps,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in \"-o stat= -p \"*)\n  if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.hung\" ]; then\n    echo $$ > \"$0.hung.tmp\" && mv \"$0.hung.tmp\" \"$0.hung\"\n    exec sleep 60\n  fi ;;\nesac\nexec {real_ps} \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ps, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nsleep 1\necho > \"$DIR/quit_sent\"\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$DIR/settled\"\n",
+        )
+        .unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("DIR", &dir)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let waited = started.elapsed();
+        let settled = dir.join("settled").exists();
+        let hung = std::fs::read_to_string(tools.join("ps.hung"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        std::thread::sleep(Duration::from_millis(200));
+        let hung_runs = !hung.is_empty() && runs(&hung);
+        if hung_runs {
+            let _ = Command::new("kill").args(["-KILL", &hung]).status();
+        }
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if !cli.is_empty() && runs(&cli) {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(settled, "quit exited despite stalled script_dead ps: {waited:?}");
+        assert!(waited < Duration::from_secs(10), "quit stayed bounded: {waited:?}");
+        assert!(!hung_runs, "no stalled script_dead ps was left running");
     }
 
     // #366 review (SFL R2 #5 and #6): `quit` bounds a stalled `ps -o ppid=` check on `mark.worker` (never leaving the
