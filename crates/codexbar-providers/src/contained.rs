@@ -410,8 +410,10 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// held for 2 s before a settle `TERM` claim (or 6 s after a `TERM` claim without `mark.term/sent`, so a delayed
     /// sweep keeps its grace period while a permanently stalled claim still recovers before `finish` quits), `kill_cli`
     /// verifies `child "$fin_pid"` (bounded `parent_is`, never signalling a reused PID), stops the stuck sweep, releases
-    /// an empty `mark.term` with `rmdir` only once that sweep is confirmed stopped, and falls back to a by-id try
-    /// (`direct`, guarded by `mark.directing`) (#366). Lookups run through `asked`, whose answer goes to a
+    /// an empty `mark.term` with `rmdir` only once that sweep is confirmed stopped (or takes over atomically via
+    /// `mark.term/hb` when `child` cannot confirm it stopped, without counting `TERM` as sent until delivery), and
+    /// falls back to a by-id try (`direct`, guarded by `mark.directing`) (#366). When the folder is gone, `USR1`/`USR2`
+    /// coordinate `TERM` ownership and delivery between the settle and helper so only one sends `TERM` (#366). Lookups run through `asked`, whose answer goes to a
     /// file of the caller's own (`mark.row.*`), so the `ps` or `pgrep` is the caller's own child and is stopped with a
     /// try, on macOS too, whose `sh` forks a subshell for `$(...)` (SFL round 5 on #365). A file that can't be written
     /// isn't read, so no earlier answer left in it is taken for this one (SFL round 4 on #365): the lookup is then read
@@ -592,7 +594,10 @@ direct() {
           fi
           [ ! -f \"$mark.term/sent\" ] || return 0
         else
-          claim_term || return 0
+          if ! claim_term; then
+            [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term/hb\" ] || [ -f \"$mark.term\" ] && return 0
+            return 1
+          fi
         fi
       fi
       kill \"-$1\" \"$cli\" 2>/dev/null || return 1
@@ -649,8 +654,32 @@ kill_cli() {
     calls=$((calls + 1))
     [ \"$calls\" -le \"$due\" ] || act=KILL
   fi
+  if [ -n \"$term_sent\" ] && [ ! -d \"${mark%/*}\" ] && [ -n \"$beat\" ]; then
+    kill -USR2 \"$beat\" 2>/dev/null
+  fi
   [ -n \"$act\" ] || return 0
+  if [ \"$act\" = TERM ] && [ ! -d \"${mark%/*}\" ]; then
+    if [ -n \"$hb_claimed\" ]; then
+      return 0
+    fi
+    if [ -z \"$settle_owns_term\" ]; then
+      if [ -n \"$beat\" ]; then
+        kill -STOP \"$beat\" 2>/dev/null
+        sleep 0.05
+        if [ -n \"$hb_claimed\" ]; then
+          kill -CONT \"$beat\" 2>/dev/null
+          return 0
+        fi
+        kill -USR1 \"$beat\" 2>/dev/null
+        kill -CONT \"$beat\" 2>/dev/null
+      fi
+      settle_owns_term=1
+    else
+      [ -z \"$beat\" ] || kill -USR1 \"$beat\" 2>/dev/null
+    fi
+  fi
   mode=both
+  takeover=
   if [ -f \"$mark.finishing\" ] || { [ \"$act\" = TERM ] && [ -n \"$term_pids\" ]; }; then
     held=$((held + 1))
     need=4
@@ -669,17 +698,23 @@ kill_cli() {
       fi
       fin_gone=1
     fi
-    if [ \"$need\" = 12 ] && [ -n \"$fin_gone\" ] && [ -z \"$term_sent\" ] && [ ! -f \"$mark.term/sent\" ] && [ ! -f \"$mark.term/hb\" ]; then
-      rmdir \"$mark.term\" 2>/dev/null
+    if [ \"$need\" = 12 ] && [ -z \"$term_sent\" ] && [ ! -f \"$mark.term/sent\" ] && [ ! -f \"$mark.term/hb\" ]; then
+      if [ -n \"$fin_gone\" ]; then
+        rmdir \"$mark.term\" 2>/dev/null
+      else
+        takeover=1
+      fi
     fi
     rm -f \"$mark.finishing\"
-    if [ -n \"$fin_pid\" ]; then
+    if [ -n \"$fin_pid\" ] && [ -n \"$fin_gone\" ]; then
       keep_tp=
       for tp in $term_pids; do [ \"$tp\" = \"$fin_pid\" ] || keep_tp=\"$keep_tp $tp\"; done
       term_pids=$keep_tp
     fi
-    fin_pid=
-    fin_act=
+    if [ -n \"$fin_gone\" ]; then
+      fin_pid=
+      fin_act=
+    fi
     held=0
     [ \"$act\" != TERM ] || [ -z \"$term_sent\" ] || return 0
     [ ! -f \"$mark.directing\" ] && { [ -z \"$dir_pid\" ] || done_job \"$dir_pid\"; } || return 0
@@ -708,6 +743,7 @@ kill_cli() {
   ( rows=$mark.row.$$.$try_n
     rc=1
     if [ \"$mode\" = direct ]; then
+      hb_takeover=$takeover
       if direct \"$act\"; then
         rc=0
         [ \"$act\" != KILL ] || touch \"$mark.killed\" 2>/dev/null
@@ -784,14 +820,6 @@ kill_kids() {
       set -- $p
       [ \"${1:-}\" = \"$kkp\" ] || continue
       kill -STOP \"$kp\" 2>/dev/null
-      for gkp in $(exec pgrep -P \"$kp\" 2>/dev/null); do
-        gp=$(exec ps -o ppid= -p \"$gkp\" 2>/dev/null)
-        set -- $gp
-        [ \"${1:-}\" = \"$kp\" ] || continue
-        kill -STOP \"$gkp\" 2>/dev/null
-        pkill -KILL -P \"$gkp\" 2>/dev/null
-        kill -KILL \"$gkp\" 2>/dev/null
-      done
       pkill -KILL -P \"$kp\" 2>/dev/null
       kill -KILL \"$kp\" 2>/dev/null
     done ) 2>/dev/null &
@@ -875,21 +903,38 @@ quit() {
   fi
   exit 0
 }
-( me=$(exec /bin/sh -c \"echo \\$PPID\")
+parent=$$
+hb_claimed=
+settle_owns_term=
+on_usr1() { hb_claimed=1; }
+on_usr2() { term_sent=1; }
+on_hb_usr1() { hb_skip_term=1; }
+on_hb_usr2() { hb_term_sent=1; [ -n \"$termed\" ] || termed=$beats; }
+trap \"\" USR1 USR2
+( trap on_hb_usr1 USR1
+  trap on_hb_usr2 USR2
+  me=$(exec /bin/sh -c \"echo \\$PPID\")
   hb_me=1
   beats=0
   termed=
+  hb_skip_term=
   hb_term_sent=
   hb_killed=
   hb_worker=
   hb_act=
   hb_n=0
   idle=0
-  while [ \"$(ps -o ppid= -p \"$me\" 2>/dev/null | tr -d \" \")\" = \"$$\" ] && [ ! -f \"$mark.done\" ]; do
+  while [ \"$(ps -o ppid= -p \"$me\" 2>/dev/null | tr -d \" \")\" = \"$parent\" ] && [ ! -f \"$mark.done\" ]; do
     beats=$((beats + 1))
     if [ -n \"$hb_worker\" ] && done_job \"$hb_worker\"; then
       if wait \"$hb_worker\" 2>/dev/null; then
-        if [ \"$hb_act\" = TERM ]; then hb_term_sent=1; [ -n \"$termed\" ] || termed=$beats; else hb_killed=1; fi
+        if [ \"$hb_act\" = TERM ]; then
+          hb_term_sent=1
+          [ -n \"$termed\" ] || termed=$beats
+          kill -USR2 \"$parent\" 2>/dev/null
+        else
+          hb_killed=1
+        fi
       fi
       hb_worker=
       hb_act=
@@ -907,7 +952,7 @@ quit() {
     act=
     hb_takeover=
     if [ ! -f \"$mark.killed\" ] && [ -z \"$hb_killed\" ] && [ -z \"$hb_worker\" ] && [ ! -f \"$mark.trying\" ]; then
-      if [ -z \"$termed\" ] && [ -z \"$hb_term_sent\" ]; then
+      if [ -z \"$termed\" ] && [ -z \"$hb_term_sent\" ] && [ -z \"$hb_skip_term\" ]; then
         if [ \"$beats\" -ge 40 ]; then
           act=TERM
           if [ -d \"$mark.term\" ] && [ ! -f \"$mark.term/sent\" ]; then
@@ -916,6 +961,12 @@ quit() {
         fi
       elif [ -n \"$termed\" ] && [ $((beats - termed)) -ge 10 ]; then
         act=KILL
+      fi
+    fi
+    if [ \"$act\" = TERM ]; then
+      kill -USR1 \"$parent\" 2>/dev/null
+      if [ -n \"$hb_skip_term\" ] || [ -n \"$hb_term_sent\" ]; then
+        act=
       fi
     fi
     if [ -n \"$act\" ]; then
@@ -942,6 +993,8 @@ quit() {
   fi
   rm -f \"$mark.trying\" \"$mark.row.try.$me.\"* \"$mark.kids.$me\" ) &
 beat=$!
+trap on_usr1 USR1
+trap on_usr2 USR2
 read -r seen 2>/dev/null < \"$mark.seen\"
 trap quit TERM
 skip=\" $1 $$ $beat \"
@@ -2562,7 +2615,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             looks.display()
         );
         let mkdir_lines = format!(
-            "case \"$last\" in *.term)\n  n=0\n  while [ \"$n\" -lt 200 ]; do\n    [ -f '{looks}' ] && [ \"$(wc -l < '{looks}' | tr -d ' ')\" -ge 31 ] && break\n    sleep 0.05\n    n=$((n + 1))\n  done\n  echo > '{delayed}' ;;\nesac",
+            "case \"$last\" in *.term)\n  n=0\n  while [ \"$n\" -lt 200 ]; do\n    if [ -f '{looks}' ] && [ \"$(wc -l < '{looks}' | tr -d ' ')\" -ge 31 ]; then\n      echo > '{delayed}'\n      break\n    fi\n    sleep 0.05\n    n=$((n + 1))\n  done ;;\nesac",
             looks = looks.display(),
             delayed = delayed.display(),
         );
@@ -3795,7 +3848,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         std::fs::write(
             &fake_ps,
             format!(
-                "#!/bin/sh\ncase \"$*\" in *\"-A\"*)\n  if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.hung\" ]; then\n    echo $$ > \"$0.hung.tmp\" && mv \"$0.hung.tmp\" \"$0.hung\"\n    exec sleep 60\n  fi ;;\nesac\nexec {real_ps} \"$@\"\n"
+                "#!/bin/sh\ncase \"$*\" in *\"-A -o pid= -o ppid=\"*)\n  if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.hung\" ]; then\n    echo $$ > \"$0.hung.tmp\" && mv \"$0.hung.tmp\" \"$0.hung\"\n    exec sleep 60\n  fi ;;\nesac\nexec {real_ps} \"$@\"\n"
             ),
         )
         .unwrap();
@@ -4111,7 +4164,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         fake(
             "pgrep",
             format!(
-                "#!/bin/sh\nif [ ! -f \"$0.stalled\" ]; then echo > \"$0.stalled\"; sleep 28; exit 3; fi\nexec {} \"$@\"\n",
+                "#!/bin/sh\nif [ ! -f \"$0.stalled\" ]; then\n  echo > \"$0.stalled\"\n  i=0; while [ ! -f \"$HOLDER/quit_sent\" ] && [ \"$i\" -lt 1400 ]; do sleep 0.05; i=$((i + 1)); done\n  exit 3\nfi\nexec {} \"$@\"\n",
                 real("pgrep")
             ),
         );
@@ -4125,7 +4178,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         let path = holder.join("stand-in.sh");
         std::fs::write(
             &path,
-            "perl -e \"$CLI\" &\ncli_pid=$!\necho \"$cli_pid\" > \"$DIR/cli\"\necho \"$cli_pid\" > \"$HOLDER/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ ! -f \"$TOOLS/pgrep.stalled\" ] && [ \"$n\" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done\nrm -rf \"$DIR\"\nn=0\nwhile [ ! -f \"$TOOLS/ps.lookup_hung\" ] && [ \"$n\" -lt 800 ]; do sleep 0.05; n=$((n + 1)); done\nsleep 0.2\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$HOLDER/settled\"\n",
+            "perl -e \"$CLI\" &\ncli_pid=$!\necho \"$cli_pid\" > \"$DIR/cli\"\necho \"$cli_pid\" > \"$HOLDER/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ ! -f \"$TOOLS/pgrep.stalled\" ] && [ \"$n\" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done\nrm -rf \"$DIR\"\nn=0\nwhile [ ! -f \"$TOOLS/ps.lookup_hung\" ] && [ \"$n\" -lt 1400 ]; do sleep 0.05; n=$((n + 1)); done\nsleep 0.2\necho > \"$HOLDER/quit_sent\"\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$HOLDER/settled\"\n",
         )
         .unwrap();
         let mut shell = run_script(&path)
@@ -4138,7 +4191,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             .spawn()
             .unwrap();
         let started = Instant::now();
-        while !holder.join("settled").exists() && started.elapsed() < Duration::from_secs(50) {
+        while !holder.join("settled").exists() && started.elapsed() < Duration::from_secs(75) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let settled = holder.join("settled").exists();
@@ -4196,7 +4249,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         std::fs::write(
             &fake_ps_a,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n  *\"-A\"*) [ ! -f \"$DIR/quit_sent\" ] || exit 0 ;;\n  \"-o ppid= -p {fake_worker_id}\")\n    if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.ppid_hung\" ]; then\n      echo $$ > \"$0.ppid_hung.tmp\" && mv \"$0.ppid_hung.tmp\" \"$0.ppid_hung\"\n      exec sleep 60\n    fi ;;\nesac\nexec {real_ps} \"$@\"\n"
+                "#!/bin/sh\ncase \"$*\" in\n  *\"-A -o pid= -o ppid=\"*) [ ! -f \"$DIR/quit_sent\" ] || exit 0 ;;\n  \"-o ppid= -p {fake_worker_id}\")\n    if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.ppid_hung\" ]; then\n      echo $$ > \"$0.ppid_hung.tmp\" && mv \"$0.ppid_hung.tmp\" \"$0.ppid_hung\"\n      exec sleep 60\n    fi ;;\nesac\nexec {real_ps} \"$@\"\n"
             ),
         )
         .unwrap();
@@ -4272,7 +4325,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         let fake_pgrep_b = tools_b.join("pgrep");
         std::fs::write(
             &fake_pgrep_b,
-            "#!/bin/sh\n[ -f \"$0.stalled\" ] || { echo > \"$0.stalled\"; sleep 24; }\nexit 3\n",
+            "#!/bin/sh\nif [ ! -f \"$0.stalled\" ]; then\n  echo > \"$0.stalled\"\n  i=0; while [ ! -f \"$DIR/quit_sent\" ] && [ \"$i\" -lt 1400 ]; do sleep 0.05; i=$((i + 1)); done\nfi\nexit 3\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake_pgrep_b, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4280,7 +4333,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         std::fs::write(
             &fake_ps_b,
             format!(
-                "#!/bin/sh\ncase \"$*\" in\n  *\"-A\"*)\n    if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.scan_hung\" ]; then\n      echo $$ > \"$0.scan_hung.tmp\" && mv \"$0.scan_hung.tmp\" \"$0.scan_hung\"\n      exec sleep 60\n    fi ;;\n  *\"ppid= -o stat=\"*)\n    if [ ! -f \"$0.lookup_hung\" ]; then\n      echo $$ > \"$0.lookup_hung.tmp\" && mv \"$0.lookup_hung.tmp\" \"$0.lookup_hung\"\n      exec sleep 60\n    fi\n    exit 2 ;;\nesac\nexec {real_ps} \"$@\"\n"
+                "#!/bin/sh\ncase \"$*\" in\n  *\"-A -o pid= -o ppid=\"*)\n    if [ -f \"$DIR/quit_sent\" ] && [ ! -f \"$0.scan_hung\" ]; then\n      echo $$ > \"$0.scan_hung.tmp\" && mv \"$0.scan_hung.tmp\" \"$0.scan_hung\"\n      exec sleep 60\n    fi ;;\n  *\"ppid= -o stat=\"*)\n    if [ ! -f \"$0.lookup_hung\" ]; then\n      echo $$ > \"$0.lookup_hung.tmp\" && mv \"$0.lookup_hung.tmp\" \"$0.lookup_hung\"\n      exec sleep 60\n    fi\n    exit 2 ;;\nesac\nexec {real_ps} \"$@\"\n"
             ),
         )
         .unwrap();
@@ -4288,7 +4341,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         let path_b = dir_b.join("stand-in.sh");
         std::fs::write(
             &path_b,
-            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ ! -f \"$TOOLS/ps.lookup_hung\" ] && [ \"$n\" -lt 800 ]; do sleep 0.05; n=$((n + 1)); done\nsleep 0.2\necho > \"$DIR/quit_sent\"\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$DIR/settled\"\n",
+            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ ! -f \"$TOOLS/ps.lookup_hung\" ] && [ \"$n\" -lt 1400 ]; do sleep 0.05; n=$((n + 1)); done\nsleep 0.2\necho > \"$DIR/quit_sent\"\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$DIR/settled\"\n",
         )
         .unwrap();
         let mut shell_b = run_script(&path_b)
@@ -4300,7 +4353,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             .spawn()
             .unwrap();
         let started_b = Instant::now();
-        while !dir_b.join("settled").exists() && started_b.elapsed() < Duration::from_secs(50) {
+        while !dir_b.join("settled").exists() && started_b.elapsed() < Duration::from_secs(75) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let settled_b = dir_b.join("settled").exists();
@@ -4366,7 +4419,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         };
         fake(
             "pgrep",
-            "#!/bin/sh\n[ -f \"$0.stalled\" ] || { echo > \"$0.stalled\"; sleep 17.5; }\nexit 3\n".to_owned(),
+            "#!/bin/sh\nif [ ! -f \"$0.stalled\" ]; then\n  echo > \"$0.stalled\"\n  i=0; while [ ! -f \"$DIR/quit_sent\" ] && [ \"$i\" -lt 1400 ]; do sleep 0.05; i=$((i + 1)); done\nfi\nexit 3\n".to_owned(),
         );
         fake(
             "ps",
@@ -4378,7 +4431,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         let path = dir.join("stand-in.sh");
         std::fs::write(
             &path,
-            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ \"$n\" -lt 600 ]; do\n  [ -f \"$DIR/beats\" ] && [ \"$(wc -l < \"$DIR/beats\" | tr -d ' ')\" -ge 39 ] && break\n  sleep 0.05\n  n=$((n + 1))\ndone\necho > \"$DIR/quit_sent\"\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$DIR/settled\"\n",
+            "perl -e \"$CLI\" &\necho $! > \"$DIR/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ \"$n\" -lt 1400 ]; do\n  [ -f \"$DIR/beats\" ] && [ \"$(wc -l < \"$DIR/beats\" | tr -d ' ')\" -ge 39 ] && break\n  sleep 0.05\n  n=$((n + 1))\ndone\necho > \"$DIR/quit_sent\"\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$DIR/settled\"\n",
         )
         .unwrap();
         let mut shell = run_script(&path)
@@ -4389,7 +4442,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
             .spawn()
             .unwrap();
         let started = Instant::now();
-        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(50) {
+        while !dir.join("settled").exists() && started.elapsed() < Duration::from_secs(75) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let settled = dir.join("settled").exists();
@@ -4479,7 +4532,7 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         let stalled_start = start_of(&stalled);
         std::fs::remove_dir_all(&dir).unwrap();
         let folder_gone = !dir.exists();
-        let stopped = until(&|| !runs(&cli), Duration::from_secs(40));
+        let stopped = until(&|| !runs(&cli), Duration::from_secs(70));
         if !stopped && !cli_start.is_empty() && start_of(&cli) == cli_start {
             let _ = Command::new("kill").args(["-KILL", &cli]).status();
         }
@@ -4494,6 +4547,125 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         assert!(stalled_seen, "the settle stalled in its first look");
         assert!(folder_gone, "the folder was deleted before the heartbeat ran");
         assert!(stopped, "the heartbeat killed the CLI by its id with the folder gone");
+    }
+
+    // #366 review (SFL R5 #1): if a sweep creates `mark.term` and stalls before `TERM`, and `child "$fin_pid"` fails
+    // so `kill_cli` cannot stop that sweep, `kill_cli` takes over via `mark.term/hb` (sending `TERM` once and
+    // suppressing the delayed sweep's `TERM`) instead of counting the unsent claim as sent and killing without `TERM`.
+    #[test]
+    fn stalled_claim_with_failed_parent_check_does_not_kill_before_term() {
+        let dir_check = folder("stalled-claim-no-parent-mark");
+        let fin_file = dir_check.join("fin_pid");
+        let real_mkdir = ["/bin/mkdir", "/usr/bin/mkdir"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("mkdir is installed");
+        let mkdir_lines = format!(
+            "case \"$last\" in *.term)\n  if [ ! -f '{fin}' ]; then\n    echo \"$PPID\" > '{fin}.tmp' && mv '{fin}.tmp' '{fin}'\n    {real_mkdir} \"$@\"\n    rc=$?\n    sleep 22\n    exit \"$rc\"\n  fi ;;\nesac",
+            fin = fin_file.display(),
+        );
+        let ps_lines = format!(
+            "case \"$*\" in \"-o ppid= -p \"*)\n  if [ -f '{fin}' ]; then\n    read -r fp < '{fin}'\n    for a; do last=$a; done\n    [ \"$last\" != \"$fp\" ] || exit 2\n  fi ;;\nesac",
+            fin = fin_file.display(),
+        );
+        let cli_counted: &[&str] = &[
+            "perl",
+            "-e",
+            r#"open(my $f, '>', $ENV{STARTED}); $SIG{TERM} = sub { open(my $t, '>>', "$ENV{STARTED}.terms") or return; print $t "t\n"; close $t }; sleep 1 for 1 .. 120"#,
+        ];
+        let fakes = [("mkdir", mkdir_lines.as_str()), ("ps", ps_lines.as_str())];
+        let look = Look {
+            fakes: &fakes,
+            app_gone: true,
+            ..Look::default()
+        };
+        let stop = stop_with_stalled_look("stalled-claim-no-parent", cli_counted, look);
+        let saw_fin = fin_file.exists();
+        let _ = std::fs::remove_dir_all(&dir_check);
+        assert!(saw_fin, "the first sweep stalled after creating mark.term");
+        assert!(stop.cli_started, "the CLI ran");
+        assert!(!stop.cli_running, "the CLI was killed");
+        assert!(stop.ended, "the stop ended: {:?}", stop.waited);
+        assert_eq!(
+            stop.terms, 1,
+            "CLI got TERM exactly once (never killed before TERM, never signalled twice)"
+        );
+    }
+
+    // #366 review (SFL R5 #3): when the folder disappears while the settle's first look is stalled, the heartbeat
+    // sends `TERM` and signals the settle via `USR1`/`USR2`, so when the look returns during the grace period the
+    // settle does not send a second `TERM`.
+    #[test]
+    fn settle_and_heartbeat_send_terminate_once_when_the_folder_is_gone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("folder-gone-single-term");
+        let holder = folder("folder-gone-single-term-holder");
+        let tools = folder("folder-gone-single-term-tools");
+        let terms_file = holder.join("terms");
+        let pgrep = tools.join("pgrep");
+        std::fs::write(
+            &pgrep,
+            format!(
+                "#!/bin/sh\nif [ ! -f \"$0.stalled\" ]; then\n  echo $$ > \"$0.stalled.tmp\" && mv \"$0.stalled.tmp\" \"$0.stalled\"\n  i=0; while [ ! -f '{terms}' ] && [ \"$i\" -lt 1400 ]; do sleep 0.05; i=$((i + 1)); done\nfi\nexit 3\n",
+                terms = terms_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut waiter = Command::new("sleep").arg("60").spawn().unwrap();
+        std::fs::write(dir.join("waiter"), waiter.id().to_string()).unwrap();
+        let started_file = holder.join("started");
+        let mut command = Command::new("perl");
+        command
+            .args([
+                "-e",
+                r#"open(my $f, '>', $ENV{STARTED}); $SIG{TERM} = sub { open(my $t, '>>', $ENV{TERMS}) or return; print $t "t\n"; close $t }; sleep 1 for 1 .. 120"#,
+            ])
+            .env("STARTED", &started_file)
+            .env("TERMS", &terms_file);
+        let path = holder.join("script.sh");
+        std::fs::write(&path, script(&command, &dir)).unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .spawn()
+            .unwrap();
+        let until = |done: &dyn Fn() -> bool, limit: Duration| {
+            let started = Instant::now();
+            while !done() && started.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            done()
+        };
+        let ran = until(
+            &|| started_file.exists() && dir.join("cli").exists(),
+            Duration::from_secs(10),
+        );
+        let cli = std::fs::read_to_string(dir.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let cli_start = start_of(&cli);
+        let _ = waiter.kill();
+        let _ = waiter.wait();
+        let stalled_marker = tools.join("pgrep.stalled");
+        let stalled_seen = until(&|| stalled_marker.exists(), Duration::from_secs(10));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stopped = until(&|| !runs(&cli), Duration::from_secs(70));
+        let terms = std::fs::read_to_string(&terms_file).unwrap_or_default().lines().count();
+        if !stopped && !cli_start.is_empty() && start_of(&cli) == cli_start {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&holder);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(ran && !cli.is_empty(), "the CLI ran and wrote its id");
+        assert!(stalled_seen, "the settle stalled in its first look");
+        assert!(stopped, "the CLI was stopped after folder deletion");
+        assert_eq!(
+            terms, 1,
+            "the CLI received TERM once when the settle resumed after the heartbeat sent TERM"
+        );
     }
 
     // #366 item 8: a script killed outright (`SIGKILL`) after `claim` and before `ended` doesn't leave its folder
