@@ -399,18 +399,19 @@ while sleep 1; [ \"$(ps -o ppid= -p $$ 2>/dev/null | tr -d \" \")\" = \"$1\" ] &
     /// step), only once its own lookup has answered, with nothing left between the claim and the `kill` that could
     /// stall. So two senders due together send it once (SFL round 2 on #365), and a sender stuck in a lookup holds no
     /// claim (SFL round 1 on #365). The claim is also what says the signal went out, so no later write it needs can
-    /// fail and leave the kill waiting for it (SFL round 3 on #365). A claim that can't be made, with no `mark.term`
-    /// there, isn't another sender's: `claim_term` falls back to atomic exclusive creation (`set -C; : > mark.term.sent`)
-    /// when writable so racing senders still send `TERM` once, and each sender also notes from its worker's exit status
-    /// that `TERM` went out (#366). The settle's signals all go
+    /// fail and leave the kill waiting for it (SFL round 3 on #365). A claim that can't be made with `mkdir`, with no
+    /// `mark.term` there, isn't another sender's: `claim_term` falls back to POSIX atomic exclusive creation on the
+    /// same path (`set -C; : > mark.term`) when writable so directory and file claims share one kernel entry and racing
+    /// senders still send `TERM` once, and each sender also notes from its worker's exit status that `TERM` went out
+    /// (#366). The settle's signals all go
     /// through `kill_cli`, which looks nothing up itself (`done_job` uses only `kill -0`, never `ps`): each try runs
     /// beside the settle, one at a time (`mark.finishing`), with its own answer file (`mark.row.<pid>.<n>`), so
     /// concurrent tries when no lock can be made never overwrite each other's lookup (#366). If `mark.finishing` stays
     /// held for 2 s before a settle `TERM` claim (or 6 s after a `TERM` claim without `mark.term/sent`, so a delayed
     /// sweep keeps its grace period while a permanently stalled claim still recovers before `finish` quits), `kill_cli`
     /// verifies `child "$fin_pid"` (bounded `parent_is`, never signalling a reused PID), stops the stuck sweep, releases
-    /// an empty `mark.term` with `rmdir`, and falls back to a by-id try (`direct`, guarded by `mark.directing`) (#366).
-    /// Lookups run through `asked`, whose answer goes to a
+    /// an empty `mark.term` with `rmdir` only once that sweep is confirmed stopped, and falls back to a by-id try
+    /// (`direct`, guarded by `mark.directing`) (#366). Lookups run through `asked`, whose answer goes to a
     /// file of the caller's own (`mark.row.*`), so the `ps` or `pgrep` is the caller's own child and is stopped with a
     /// try, on macOS too, whose `sh` forks a subshell for `$(...)` (SFL round 5 on #365). A file that can't be written
     /// isn't read, so no earlier answer left in it is taken for this one (SFL round 4 on #365): the lookup is then read
@@ -466,7 +467,7 @@ asked() {
       case \"$line\" in \"= \"*) answered=${line#= } ;; *) said=\"$said $line\" ;; esac
     done 2>/dev/null < \"$rows\"
   else
-    said=$(\"$@\" 2>/dev/null)
+    said=$(exec \"$@\" 2>/dev/null)
     answered=$?
   fi
 }
@@ -543,15 +544,10 @@ running() {
   [ -z \"$2\" ] || [ \"$(stamp \"$1\")\" = \"$2\" ]
 }
 claim_term() {
-  [ ! -f \"$mark.term.sent\" ] || return 1
-  if mkdir \"$mark.term\" 2>/dev/null; then
-    [ ! -f \"$mark.term.sent\" ] && return 0
-    rmdir \"$mark.term\" 2>/dev/null
-    return 1
-  fi
-  [ ! -d \"$mark.term\" ] || return 1
-  if ( set -C; : > \"$mark.term.sent\" ) 2>/dev/null; then return 0; fi
-  [ ! -f \"$mark.term.sent\" ]
+  if mkdir \"$mark.term\" 2>/dev/null; then return 0; fi
+  [ ! -e \"$mark.term\" ] || return 1
+  if ( set -C; : > \"$mark.term\" ) 2>/dev/null; then return 0; fi
+  [ ! -e \"$mark.term\" ]
 }
 signal() {
   mine || return 2
@@ -564,7 +560,7 @@ signal() {
     claim_term || ! known || spare=$cli
   fi
   for child in $kids; do
-    [ \"$child\" = \"$$\" ] || [ \"$child\" = \"$spare\" ] || { [ \"$1\" = TERM ] && [ -f \"$mark.term/hb\" ]; } || kill \"-$1\" \"$child\" 2>/dev/null
+    [ \"$child\" = \"$$\" ] || [ \"$child\" = \"$spare\" ] || { [ \"$1\" = TERM ] && { [ -f \"$mark.term/hb\" ] || [ -f \"$mark.term/sent\" ]; }; } || kill \"-$1\" \"$child\" 2>/dev/null
   done
   [ \"$1\" != TERM ] || [ -n \"$spare\" ] || [ -f \"$mark.term/hb\" ] || ( : > \"$mark.term/sent\" ) 2>/dev/null
   [ \"$found\" -le 1 ]
@@ -637,7 +633,7 @@ term_done() {
     fi
   done
   term_pids=$keep_tp
-  if [ -z \"$term_sent\" ] && { [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term/hb\" ] || [ -f \"$mark.term.sent\" ] || { [ -d \"$mark.term\" ] && [ -z \"$term_pids\" ]; }; }; then
+  if [ -z \"$term_sent\" ] && { [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term/hb\" ] || [ -f \"$mark.term\" ] || { [ -d \"$mark.term\" ] && [ -z \"$term_pids\" ]; }; }; then
     term_sent=1
   fi
   [ -n \"$term_sent\" ]
@@ -662,14 +658,18 @@ kill_cli() {
       need=12
     fi
     [ \"$held\" -ge \"$need\" ] || return 0
-    if [ -n \"$fin_pid\" ] && child \"$fin_pid\"; then
+    fin_gone=
+    if [ -z \"$fin_pid\" ] || done_job \"$fin_pid\"; then
+      fin_gone=1
+    elif child \"$fin_pid\"; then
       ps_hung=
       stop_tree \"$fin_pid\"
       if wait \"$fin_pid\" 2>/dev/null && [ \"$fin_act\" = TERM ]; then
         term_sent=1
       fi
+      fin_gone=1
     fi
-    if [ \"$need\" = 12 ] && [ -z \"$term_sent\" ] && [ ! -f \"$mark.term/sent\" ] && [ ! -f \"$mark.term/hb\" ]; then
+    if [ \"$need\" = 12 ] && [ -n \"$fin_gone\" ] && [ -z \"$term_sent\" ] && [ ! -f \"$mark.term/sent\" ] && [ ! -f \"$mark.term/hb\" ]; then
       rmdir \"$mark.term\" 2>/dev/null
     fi
     rm -f \"$mark.finishing\"
@@ -777,17 +777,50 @@ parent_is() {
   kill -KILL \"$ppid_job\" 2>/dev/null
   return 1
 }
+kill_kids() {
+  kkp=$1
+  ( for kp in $(exec pgrep -P \"$kkp\" 2>/dev/null); do
+      p=$(exec ps -o ppid= -p \"$kp\" 2>/dev/null)
+      set -- $p
+      [ \"${1:-}\" = \"$kkp\" ] || continue
+      kill -STOP \"$kp\" 2>/dev/null
+      for gkp in $(exec pgrep -P \"$kp\" 2>/dev/null); do
+        gp=$(exec ps -o ppid= -p \"$gkp\" 2>/dev/null)
+        set -- $gp
+        [ \"${1:-}\" = \"$kp\" ] || continue
+        kill -STOP \"$gkp\" 2>/dev/null
+        pkill -KILL -P \"$gkp\" 2>/dev/null
+        kill -KILL \"$gkp\" 2>/dev/null
+      done
+      pkill -KILL -P \"$kp\" 2>/dev/null
+      kill -KILL \"$kp\" 2>/dev/null
+    done ) 2>/dev/null &
+  kk_job=$!
+  kkt=0
+  while ! done_job \"$kk_job\" && [ \"$kkt\" -lt 10 ]; do
+    sleep 0.1
+    kkt=$((kkt + 1))
+  done
+  if ! done_job \"$kk_job\"; then
+    pkill -KILL -P \"$kk_job\" 2>/dev/null
+    kill -KILL \"$kk_job\" 2>/dev/null
+  fi
+}
 child() { parent_is \"$1\" \"$$\"; }
 stop_tree() {
   kill -STOP \"$1\" 2>/dev/null
-  kids_of \"$1\"
-  subs=$kout
-  for sub in $subs; do
-    parent_is \"$sub\" \"$1\" || continue
-    kill -STOP \"$sub\" 2>/dev/null
-    pkill -KILL -P \"$sub\" 2>/dev/null
-    kill -KILL \"$sub\" 2>/dev/null
-  done
+  if [ -d \"${mark%/*}\" ]; then
+    kids_of \"$1\"
+    subs=$kout
+    for sub in $subs; do
+      parent_is \"$sub\" \"$1\" || continue
+      kill -STOP \"$sub\" 2>/dev/null
+      pkill -KILL -P \"$sub\" 2>/dev/null
+      kill -KILL \"$sub\" 2>/dev/null
+    done
+  else
+    kill_kids \"$1\"
+  fi
   pkill -KILL -P \"$1\" 2>/dev/null
   kill -KILL \"$1\" 2>/dev/null
 }
@@ -813,15 +846,19 @@ quit() {
   ps_hung=
   if [ -n \"$beat\" ] && child \"$beat\"; then
     kill -STOP \"$beat\" 2>/dev/null
-    kids_of \"$beat\"
-    bw=$kout
-    for w in $bw; do
-      parent_is \"$w\" \"$beat\" || continue
-      stop_tree \"$w\"
-    done
-    read -r worker 2>/dev/null < \"$mark.worker\"
-    if [ -n \"$worker\" ] && parent_is \"$worker\" \"$beat\"; then
-      stop_tree \"$worker\"
+    if [ -d \"${mark%/*}\" ]; then
+      kids_of \"$beat\"
+      bw=$kout
+      for w in $bw; do
+        parent_is \"$w\" \"$beat\" || continue
+        stop_tree \"$w\"
+      done
+      read -r worker 2>/dev/null < \"$mark.worker\"
+      if [ -n \"$worker\" ] && parent_is \"$worker\" \"$beat\"; then
+        stop_tree \"$worker\"
+      fi
+    else
+      kill_kids \"$beat\"
     fi
     pkill -KILL -P \"$beat\" 2>/dev/null
     kill -KILL \"$beat\" 2>/dev/null
@@ -861,9 +898,9 @@ quit() {
     [ \"$idle\" -lt 20 ] || break
     touch \"$mark\" 2>/dev/null
     if [ -z \"$termed\" ]; then
-      if [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term.sent\" ]; then
+      if [ -f \"$mark.term/sent\" ] || [ -f \"$mark.term\" ]; then
         termed=$beats
-      elif [ -d \"$mark.term\" ] && [ ! -f \"$mark.finishing\" ] && [ -z \"$hb_worker\" ]; then
+      elif [ -d \"$mark.term\" ] && [ ! -f \"$mark.finishing\" ] && [ ! -f \"$mark.directing\" ] && [ -z \"$hb_worker\" ]; then
         termed=$beats
       fi
     fi
@@ -4049,6 +4086,92 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         assert!(settled, "quit exited despite stalled script_dead ps: {waited:?}");
         assert!(waited < Duration::from_secs(10), "quit stayed bounded: {waited:?}");
         assert!(!hung_runs, "no stalled script_dead ps was left running");
+    }
+
+    // #366 review (SFL R4 #3): when the sign-in folder is deleted and the heartbeat's by-id worker stalls in `ps`
+    // through command substitution, `quit` still kills that lookup beneath the worker without needing temp files.
+    #[test]
+    fn quit_stops_a_heartbeat_lookup_when_the_folder_is_gone() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = folder("quit-folder-gone-lookup");
+        let holder = folder("quit-folder-gone-lookup-holder");
+        let tools = folder("quit-folder-gone-lookup-tools");
+        let real = |tool: &str| {
+            [format!("/usr/bin/{tool}"), format!("/bin/{tool}")]
+                .into_iter()
+                .find(|path| Path::new(path).exists())
+                .expect("installed")
+        };
+        let fake = |tool: &str, body: String| {
+            let path = tools.join(tool);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        fake(
+            "pgrep",
+            format!(
+                "#!/bin/sh\nif [ ! -f \"$0.stalled\" ]; then echo > \"$0.stalled\"; sleep 28; exit 3; fi\nexec {} \"$@\"\n",
+                real("pgrep")
+            ),
+        );
+        fake(
+            "ps",
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *\"ppid= -o stat=\"*)\n  if [ ! -d \"$DIR\" ] && [ ! -f \"$0.lookup_hung\" ]; then\n    echo $$ > \"$0.lookup_hung.tmp\" && mv \"$0.lookup_hung.tmp\" \"$0.lookup_hung\"\n    exec sleep 60\n  fi ;;\nesac\nexec {} \"$@\"\n",
+                real("ps")
+            ),
+        );
+        let path = holder.join("stand-in.sh");
+        std::fs::write(
+            &path,
+            "perl -e \"$CLI\" &\ncli_pid=$!\necho \"$cli_pid\" > \"$DIR/cli\"\necho \"$cli_pid\" > \"$HOLDER/cli\"\n/bin/sh -c \"$SETTLE\" sh $$ + \"$DIR/stopping\" '' &\nsp=$!\nn=0\nwhile [ ! -f \"$TOOLS/pgrep.stalled\" ] && [ \"$n\" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done\nrm -rf \"$DIR\"\nn=0\nwhile [ ! -f \"$TOOLS/ps.lookup_hung\" ] && [ \"$n\" -lt 800 ]; do sleep 0.05; n=$((n + 1)); done\nsleep 0.2\nkill -TERM \"$sp\" 2>/dev/null\nwait \"$sp\"\ntouch \"$HOLDER/settled\"\n",
+        )
+        .unwrap();
+        let mut shell = run_script(&path)
+            .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", tools.display()))
+            .env("DIR", &dir)
+            .env("HOLDER", &holder)
+            .env("TOOLS", &tools)
+            .env("CLI", STUBBORN[2])
+            .env("SETTLE", std::ffi::OsStr::from_bytes(super::terminal::settle()))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !holder.join("settled").exists() && started.elapsed() < Duration::from_secs(50) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let settled = holder.join("settled").exists();
+        let lookup_hung = std::fs::read_to_string(tools.join("ps.lookup_hung"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        std::thread::sleep(Duration::from_millis(200));
+        let lookup_runs = !lookup_hung.is_empty() && runs(&lookup_hung);
+        if lookup_runs {
+            let _ = Command::new("kill").args(["-KILL", &lookup_hung]).status();
+        }
+        let cli = std::fs::read_to_string(holder.join("cli"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if !cli.is_empty() && runs(&cli) {
+            let _ = Command::new("kill").args(["-KILL", &cli]).status();
+        }
+        let _ = shell.kill();
+        let _ = shell.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&holder);
+        let _ = std::fs::remove_dir_all(&tools);
+        assert!(settled, "quit finished with the folder gone");
+        assert!(
+            !lookup_hung.is_empty(),
+            "heartbeat worker stalled in ps after folder deletion"
+        );
+        assert!(
+            !lookup_runs,
+            "quit killed the heartbeat worker's stalled lookup without temp files"
+        );
     }
 
     // #366 review (SFL R2 #5 and #6): `quit` bounds a stalled `ps -o ppid=` check on `mark.worker` (never leaving the
