@@ -172,9 +172,13 @@ fn accounts_page(cx: &App) -> SettingPage {
         if records.is_empty() {
             group = group.item(SettingItem::render(move |_, _, cx| {
                 let enabled = SettingsHub::global(cx).settings().is_enabled(info.id);
+                let cli = enabled
+                    .then(|| crate::sign_in_help::cli_for(info.id, info.default_method))
+                    .flatten();
                 h_flex()
                     .w_full()
                     .justify_between()
+                    .items_center()
                     .gap_3()
                     .child(
                         div()
@@ -186,7 +190,19 @@ fn accounts_page(cx: &App) -> SettingPage {
                                 "Off"
                             }),
                     )
-                    .child(add_button(info.id))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when_some(cli, |this, cli| {
+                                this.child(cli_sign_in_button(
+                                    SharedString::from(format!("cli-sign-in-default-{}", info.id)),
+                                    cli,
+                                    cx,
+                                ))
+                            })
+                            .child(add_button(info.id)),
+                    )
             }));
         } else {
             for record in records {
@@ -222,6 +238,44 @@ fn add_button(provider: &'static str) -> impl IntoElement {
         .small()
         .label("Add account…")
         .on_click(move |_, window, cx| open_account_dialog(provider, None, window, cx))
+}
+
+fn cli_sign_in_button(id: SharedString, cli: codexbar_providers::cli_sign_in::Cli, cx: &App) -> impl IntoElement {
+    let running = crate::sign_in_help::is_running(cx, cli);
+    Button::new(id)
+        .small()
+        .ghost()
+        .label(if running {
+            format!("Waiting for {}…", cli.name())
+        } else {
+            format!("Sign in with {}…", cli.name())
+        })
+        .loading(running)
+        .on_click(move |_, window, cx| start_cli_sign_in(cli, window, cx))
+}
+
+fn start_cli_sign_in(cli: codexbar_providers::cli_sign_in::Cli, window: &mut Window, cx: &mut App) {
+    if !crate::sign_in_help::try_start(cx, cli) {
+        return;
+    }
+    let service = crate::sign_in_help::service(cx);
+    window
+        .spawn(cx, async move |cx| {
+            let result = cx.background_spawn(async move { service.sign_in(cli) }).await;
+            let _ = cx.update(|_, cx| {
+                crate::sign_in_help::finish(cx, cli);
+                match result {
+                    Ok(()) => {
+                        SettingsHub::set_error(cx, None);
+                        SettingsHub::request_refresh(cx);
+                    }
+                    Err(error) => {
+                        SettingsHub::set_error(cx, Some(crate::sign_in_help::cli_failure(cli, &error).into()));
+                    }
+                }
+            });
+        })
+        .detach();
 }
 
 /// One account row: name, method and secret status, an on/off switch, Edit… and Remove….
@@ -321,13 +375,7 @@ fn account_item(record: AccountRecord) -> SettingItem {
                     Button::new(SharedString::from(format!("sign-in-{}", current.id)))
                         .small()
                         .ghost()
-                        .label(if kind == Managed::Gemini {
-                            "Connect Antigravity…"
-                        } else if signed_in {
-                            "Sign in again…"
-                        } else {
-                            "Sign in…"
-                        })
+                        .label(crate::sign_in_help::managed_label(kind, signed_in))
                         .disabled(read_only)
                         .on_click(move |_, window, cx| kind.sign_in(&sign_in_id, window, cx)),
                 )
@@ -346,6 +394,19 @@ fn account_item(record: AccountRecord) -> SettingItem {
                     )
                 })
             })
+            .when_some(
+                managed
+                    .is_none()
+                    .then(|| crate::sign_in_help::cli_for(&current.provider, current.method))
+                    .flatten(),
+                |this, cli| {
+                    this.child(cli_sign_in_button(
+                        SharedString::from(format!("cli-sign-in-{}", current.id)),
+                        cli,
+                        cx,
+                    ))
+                },
+            )
             .when(current.provider != names::MUSE_CODE, |this| {
                 this.child(
                     Button::new(SharedString::from(format!("sus-price-{}", current.id)))

@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const CLI_EXIT_POLL: Duration = Duration::from_secs(1);
 const APPS_LIMITATION: &str = "Gemini Apps website usage is separate. Saved sessions still work, but new Google website sign-in is unavailable here: the controlled-browser login was reported blocked, and Antigravity OAuth cannot supply website cookies.";
 const SAME_ACCOUNT: &str = "Connect the same Google account whose usage belongs here. Antigravity has one shared local sign-in; CodexBar cannot verify its Google identity. Use a different CodexBar account for different history.";
 
@@ -141,20 +142,34 @@ pub fn sign_in(record_id: &str, window: &mut Window, cx: &mut App) {
     let cancel_button = cancel.clone();
     let cli = pending.clone();
     let id = record.id.clone();
+    let reconnecting = record.gemini_coding;
+    let watch_active = active.clone();
     let service = cx.global::<Service>().0.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let _keep = &guard;
         let phase = shown.borrow().clone();
         let checking = matches!(phase, Stage::Checking);
         let stopped = cancel_button.load(Ordering::SeqCst);
+        let cli_open = cli.borrow().is_some();
+        let prompt_open = matches!(phase, Stage::Failed(_)) && !cli_open;
         let text = match phase {
             Stage::Checking => "Checking Antigravity's existing local sign-in through its usage command…",
-            Stage::Waiting => "The Antigravity CLI is open. Complete its sign-in in your default system browser, then choose Check connection. No model prompt is submitted.",
-            Stage::Failed(_) => "The Antigravity connection has not been verified. Follow the message below, or open the CLI to sign in.",
+            Stage::Waiting => "The Antigravity CLI is open. Complete its sign-in in your default system browser, then close it or choose Check connection. No model prompt is submitted.",
+            Stage::Failed(_) => "The Antigravity connection has not been verified. Open Antigravity sign-in to authenticate in your default browser, or check the connection again.",
         };
         let open_stage = shown.clone(); let open_cli = cli.clone(); let open_service = service.clone(); let open_dir = dir.clone();
+        let open_id = id.clone(); let open_cancel = cancel_button.clone(); let open_active = watch_active.clone();
         let check_stage = shown.clone(); let check_cancel = cancel_button.clone(); let check_id = id.clone(); let check_pending = cli.clone();
-        dialog.title(format!("Connect “{}” to Antigravity", record.label)).w(crate::zoom::scaled(560., cx))
+        let title = if reconnecting {
+            format!("Reconnect “{}” to Antigravity", record.label)
+        } else {
+            format!("Connect “{}” to Antigravity", record.label)
+        };
+        let open_button = Button::new("antigravity-open-cli").label("Open Antigravity sign-in").disabled(checking || stopped || cli_open);
+        let open_button = if prompt_open { open_button.primary() } else { open_button.outline() };
+        let check_button = Button::new("antigravity-check").label("Check connection").disabled(checking || stopped);
+        let check_button = if prompt_open { check_button.outline() } else { check_button.primary() };
+        dialog.title(title).w(crate::zoom::scaled(560., cx))
             .child(v_flex().gap_3()
                 .child(div().id("gemini-sign-in-status").role(Role::Status).test_support().aria_label(text).text_sm().child(text))
                 .child(div().id("gemini-sign-in-same-account").test_support().aria_label(SAME_ACCOUNT).text_xs().text_color(cx.theme().muted_foreground).child(SAME_ACCOUNT))
@@ -163,21 +178,31 @@ pub fn sign_in(record_id: &str, window: &mut Window, cx: &mut App) {
                     this.child(div().id("gemini-sign-in-error").role(Role::Alert).test_support().aria_label(error.clone()).text_sm().text_color(cx.theme().danger).child(error))
                 }))
             .footer(DialogFooter::new()
-                .child(Button::new("antigravity-open-cli").outline().label("Open Antigravity sign-in").disabled(checking || stopped || cli.borrow().is_some())
-                    .on_click(move |_, window, _| {
-                        if open_cli.borrow().is_some() { return; }
-                        match open_service.open(&open_dir) {
-                            Ok(process) => { *open_cli.borrow_mut() = Some(process); *open_stage.borrow_mut() = Stage::Waiting; }
-                            Err(error) => *open_stage.borrow_mut() = Stage::Failed(error.into()),
+                .child(open_button.on_click(move |_, window, cx| {
+                    if open_cli.borrow().is_some() { return; }
+                    match open_service.open(&open_dir) {
+                        Ok(process) => {
+                            *open_cli.borrow_mut() = Some(process);
+                            *open_stage.borrow_mut() = Stage::Waiting;
+                            watch_cli(
+                                open_id.clone(),
+                                open_stage.clone(),
+                                open_cancel.clone(),
+                                open_active.clone(),
+                                open_cli.clone(),
+                                window,
+                                cx,
+                            );
                         }
-                        window.refresh();
-                    }))
-                .child(Button::new("antigravity-check").primary().label("Check connection").disabled(checking || stopped)
-                    .on_click(move |_, window, cx| {
-                        if !matches!(*check_stage.borrow(), Stage::Checking) {
-                            check(check_id.clone(), check_stage.clone(), check_cancel.clone(), check_pending.clone(), window, cx);
-                        }
-                    }))
+                        Err(error) => *open_stage.borrow_mut() = Stage::Failed(error.into()),
+                    }
+                    window.refresh();
+                }))
+                .child(check_button.on_click(move |_, window, cx| {
+                    if !matches!(*check_stage.borrow(), Stage::Checking) {
+                        check(check_id.clone(), check_stage.clone(), check_cancel.clone(), check_pending.clone(), window, cx);
+                    }
+                }))
                 .child(DialogClose::new().trigger(|button| button.outline().label(if stopped { "Close" } else { "Cancel" }))))
     });
     check(record.id, stage.clone(), cancel.clone(), pending.clone(), window, cx);
@@ -193,6 +218,55 @@ pub fn sign_in(record_id: &str, window: &mut Window, cx: &mut App) {
                 "The connection timed out. Open it again to retry. Any sign-in saved by Antigravity is kept.".into(),
             );
             let _ = cx.update(|window, _| window.refresh());
+        })
+        .detach();
+}
+
+/// Watches the launched Antigravity CLI so closing its console releases the launch button and triggers one check.
+fn watch_cli(
+    record_id: String,
+    stage: Rc<RefCell<Stage>>,
+    cancel: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    pending: Pending,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor().timer(CLI_EXIT_POLL).await;
+                if !active.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                let done = cx.update(|window, cx| {
+                    let mut slot = pending.borrow_mut();
+                    let Some(cli) = slot.as_mut() else {
+                        return true;
+                    };
+                    if !cli.finished() {
+                        return false;
+                    }
+                    slot.take();
+                    drop(slot);
+                    if !matches!(*stage.borrow(), Stage::Checking) {
+                        check(
+                            record_id.clone(),
+                            stage.clone(),
+                            cancel.clone(),
+                            pending.clone(),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        window.refresh();
+                    }
+                    true
+                });
+                if done.unwrap_or(true) {
+                    return;
+                }
+            }
         })
         .detach();
 }
