@@ -17,11 +17,16 @@ pub fn program_names(name: &str) -> Vec<String> {
     }
 }
 
-/// Folders searched after PATH, where CLI installers put programs. A macOS app started from Finder or at login gets
-/// only the system's PATH, not the one the user's shell builds, so these are where its CLIs are found.
+/// Folders searched after PATH, where CLI installers put programs. A desktop app started from Finder, Explorer or at
+/// login can get a minimal or stale PATH, so these are where its CLIs are still found.
 fn install_dirs() -> Vec<PathBuf> {
     if cfg!(windows) {
-        return Vec::new();
+        return windows_install_dirs(
+            home_dir().as_deref(),
+            std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+            std::env::var_os("APPDATA").as_deref().map(Path::new),
+            std::env::var_os("ProgramFiles").as_deref().map(Path::new),
+        );
     }
     let mut dirs: Vec<PathBuf> = home_dir()
         .map(|home| vec![home.join(".local").join("bin"), home.join("bin")])
@@ -31,6 +36,36 @@ fn install_dirs() -> Vec<PathBuf> {
             .into_iter()
             .map(PathBuf::from),
     );
+    dirs
+}
+
+/// Usual Windows CLI install folders, searched after PATH so a stale or truncated desktop PATH still finds native and
+/// package-managed CLIs (such as Claude Code in `%USERPROFILE%\.local\bin` or npm CLIs in `%APPDATA%\npm`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn windows_install_dirs(
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+    }
+    if let Some(app_data) = app_data {
+        dirs.push(app_data.join("npm"));
+    }
+    if let Some(local) = local_app_data {
+        dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        dirs.push(local.join("Programs").join("GitHub CLI"));
+        dirs.push(local.join("cursor-agent"));
+        dirs.push(local.join("agy").join("bin"));
+    }
+    if let Some(program_files) = program_files {
+        dirs.push(program_files.join("GitHub CLI"));
+    }
     dirs
 }
 
@@ -74,14 +109,19 @@ pub(crate) fn in_working_folder(command: &mut std::process::Command) {
     }
 }
 
-/// A command for the CLI `program`, a path or a bare name. On macOS and Linux a bare name is looked up like
-/// `find_program`, and the CLI's PATH gains its own folder and the usual install folders: an npm-installed CLI is a
-/// `#!/usr/bin/env node` script, and a macOS app's PATH doesn't reach `node` (#161). Windows starts it as before.
+/// A command for the CLI `program`, a path or a bare name. A bare name is looked up like `find_program` so a desktop
+/// app with a stale or minimal PATH still finds CLIs in their usual install folders (#161). On macOS and Linux the
+/// CLI's PATH also gains its own folder and the usual install folders so `#!/usr/bin/env node` wrappers reach `node`.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let program = Path::new(program.as_ref());
     #[cfg(windows)]
     {
-        std::process::Command::new(program)
+        let bare = program.components().count() == 1 && program.extension().is_none();
+        let resolved = bare
+            .then(|| find_program(&program.to_string_lossy()))
+            .flatten()
+            .unwrap_or_else(|| program.to_owned());
+        std::process::Command::new(resolved)
     }
     #[cfg(not(windows))]
     {
@@ -209,6 +249,30 @@ mod tests {
         assert!(path.contains(&PathBuf::from("/opt/homebrew/bin")));
         let unique: std::collections::HashSet<_> = path.iter().collect();
         assert_eq!(unique.len(), path.len(), "each folder once");
+    }
+
+    #[test]
+    fn windows_install_folders_cover_native_and_package_managed_clis() {
+        assert!(windows_install_dirs(None, None, None, None).is_empty());
+        let dirs = windows_install_dirs(
+            Some(Path::new("home")),
+            Some(Path::new("local")),
+            Some(Path::new("roaming")),
+            Some(Path::new("program-files")),
+        );
+        for expected in [
+            PathBuf::from("home").join(".local").join("bin"),
+            PathBuf::from("home").join("bin"),
+            PathBuf::from("home").join("scoop").join("shims"),
+            PathBuf::from("roaming").join("npm"),
+            PathBuf::from("local").join("Microsoft").join("WinGet").join("Links"),
+            PathBuf::from("local").join("Programs").join("GitHub CLI"),
+            PathBuf::from("local").join("cursor-agent"),
+            PathBuf::from("local").join("agy").join("bin"),
+            PathBuf::from("program-files").join("GitHub CLI"),
+        ] {
+            assert!(dirs.contains(&expected), "missing {}", expected.display());
+        }
     }
 
     #[cfg(not(windows))]
