@@ -73,11 +73,26 @@ fn has_own_sign_in(provider: &str) -> bool {
 
 /// The button that starts or renews a CodexBar sign-in: reconnect wording when the account is already connected.
 pub fn managed_label(kind: Managed, connected: bool) -> &'static str {
-    match (kind, connected) {
-        (Managed::Gemini, true) => "Reconnect Antigravity…",
-        (Managed::Gemini, false) => "Connect Antigravity…",
-        (_, true) => "Sign in again…",
-        (_, false) => "Sign in…",
+    if connected {
+        managed_reconnect_label(kind)
+    } else {
+        managed_connect_label(kind)
+    }
+}
+
+fn managed_connect_label(kind: Managed) -> &'static str {
+    if kind == Managed::Gemini {
+        "Connect Antigravity…"
+    } else {
+        "Sign in…"
+    }
+}
+
+fn managed_reconnect_label(kind: Managed) -> &'static str {
+    if kind == Managed::Gemini {
+        "Reconnect Antigravity…"
+    } else {
+        "Sign in again…"
     }
 }
 
@@ -107,6 +122,15 @@ pub fn finish(cx: &mut App, cli: Cli) {
     if cx.has_global::<RunningClis>() {
         cx.update_global(|running: &mut RunningClis, _| running.0.remove(&cli));
         cx.refresh_windows();
+    }
+}
+
+/// Completes a CLI sign-in at app scope so closing the originating window never leaves `RunningClis` stuck, and
+/// requests a provider refresh when the CLI succeeded.
+pub fn finish_cli(cx: &mut App, cli: Cli, succeeded: bool) {
+    finish(cx, cli);
+    if succeeded {
+        crate::settings_hub::SettingsHub::request_refresh(cx);
     }
 }
 

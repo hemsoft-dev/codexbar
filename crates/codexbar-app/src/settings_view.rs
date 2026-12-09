@@ -251,31 +251,27 @@ fn cli_sign_in_button(id: SharedString, cli: codexbar_providers::cli_sign_in::Cl
             format!("Sign in with {}…", cli.name())
         })
         .loading(running)
-        .on_click(move |_, window, cx| start_cli_sign_in(cli, window, cx))
+        .on_click(move |_, _, cx| start_cli_sign_in(cli, cx))
 }
 
-fn start_cli_sign_in(cli: codexbar_providers::cli_sign_in::Cli, window: &mut Window, cx: &mut App) {
+fn start_cli_sign_in(cli: codexbar_providers::cli_sign_in::Cli, cx: &mut App) {
     if !crate::sign_in_help::try_start(cx, cli) {
         return;
     }
     let service = crate::sign_in_help::service(cx);
-    window
-        .spawn(cx, async move |cx| {
-            let result = cx.background_spawn(async move { service.sign_in(cli) }).await;
-            let _ = cx.update(|_, cx| {
-                crate::sign_in_help::finish(cx, cli);
-                match result {
-                    Ok(()) => {
-                        SettingsHub::set_error(cx, None);
-                        SettingsHub::request_refresh(cx);
-                    }
-                    Err(error) => {
-                        SettingsHub::set_error(cx, Some(crate::sign_in_help::cli_failure(cli, &error).into()));
-                    }
+    cx.spawn(async move |cx| {
+        let result = cx.background_spawn(async move { service.sign_in(cli) }).await;
+        cx.update(|cx| {
+            crate::sign_in_help::finish_cli(cx, cli, result.is_ok());
+            match result {
+                Ok(()) => SettingsHub::set_error(cx, None),
+                Err(error) => {
+                    SettingsHub::set_error(cx, Some(crate::sign_in_help::cli_failure(cli, &error).into()));
                 }
-            });
-        })
-        .detach();
+            }
+        });
+    })
+    .detach();
 }
 
 /// One account row: name, method and secret status, an on/off switch, Edit… and Remove….

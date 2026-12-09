@@ -10600,6 +10600,123 @@ fn settings_accounts_runs_cli_sign_in_for_cli_accounts_and_default_rows(cx: &mut
 }
 
 #[gpui_kit::test]
+fn closing_dashboard_or_settings_while_cli_sign_in_runs_still_clears_running_state(cx: &mut TestAppContext) {
+    use codexbar_providers::cli_sign_in::Cli;
+    let settings = TempSettings::new(
+        "close-window-cli-sign-in",
+        r#"{ "accountConfigurationVersion": 1, "accounts": [
+            { "id": "cp-1", "providerId": "Copilot", "displayLabel": "Work", "enabled": true,
+              "authenticationMethod": "CommandLine", "externalAccountId": "octocat" } ] }"#,
+    );
+    let cli = Arc::new(FakeCliSignIn::default());
+    cx.update(|cx| crate::sign_in_help::init_with(cx, cli.clone()));
+    let copilot = FakeProvider::for_account(Provider::Copilot, "cp-1", None).failing_with(ProviderError::NotSignedIn {
+        hint: "Sign in to the GitHub CLI for this account.",
+    });
+    let dashboard = open_live(cx, &settings, vec![copilot]);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let before = cx.update(|cx| SettingsHub::refresh_requests(cx));
+    click_unparked(cx, handle, "cli-sign-in-Copilot-cp-1");
+    assert!(cx.update(|cx| crate::sign_in_help::is_running(cx, Cli::GitHub)));
+    // Close the dashboard window and drop its entity before the background CLI sign-in finishes.
+    cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
+    drop(dashboard);
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|cx| crate::sign_in_help::is_running(cx, Cli::GitHub)),
+        "closing the dashboard while signing in must not leave RunningClis stuck"
+    );
+    assert!(
+        cx.update(|cx| SettingsHub::refresh_requests(cx)) > before,
+        "completing a sign-in after closing the dashboard still triggers a refresh"
+    );
+    assert!(
+        cx.update(|cx| crate::sign_in_help::try_start(cx, Cli::GitHub)),
+        "the CLI can be started again after cleanup"
+    );
+    cx.update(|cx| crate::sign_in_help::finish(cx, Cli::GitHub));
+
+    // Same guarantee when closing Settings while a CLI sign-in started from Settings is in flight.
+    let settings_handle = open_settings_page(cx, &settings, MemoryCredentialStore::default(), 1);
+    cx.update_window(settings_handle, |_, window, cx| {
+        window.within("settings-sidebar").click("0-1-0", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click_unparked(cx, settings_handle, "cli-sign-in-default-Codex");
+    assert!(cx.update(|cx| crate::sign_in_help::is_running(cx, Cli::Codex)));
+    cx.update_window(settings_handle, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|cx| crate::sign_in_help::is_running(cx, Cli::Codex)),
+        "closing Settings while signing in must not leave RunningClis stuck"
+    );
+}
+
+#[gpui_kit::test]
+fn focused_failure_lookup_ignores_another_providers_matching_account_id(cx: &mut TestAppContext) {
+    struct OutcomeFailure;
+    impl UsageProvider for OutcomeFailure {
+        fn name(&self) -> &'static str {
+            "Claude"
+        }
+        fn fetch(&self, _now: chrono::DateTime<chrono::Utc>) -> Result<Vec<AccountSnapshot>, ProviderError> {
+            Ok(Vec::new())
+        }
+        fn fetch_outcomes(
+            &self,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Vec<codexbar_providers::AccountOutcome>, ProviderError> {
+            Ok(vec![codexbar_providers::AccountOutcome::Failed {
+                account: AccountId::new("shared-id"),
+                label: None,
+                error: ProviderError::NotSignedIn {
+                    hint: "Sign in to Claude Code with your Claude account.",
+                },
+            }])
+        }
+    }
+
+    let settings = TempSettings::new("focused-failure-provider-scope", "{}");
+    let codex = FakeProvider::for_account(Provider::Codex, "shared-id", None).failing_with(ProviderError::Expired {
+        hint: "Sign in to the Codex CLI again.",
+    });
+    codex.set(Some(0.4));
+    let _dashboard = open_live_fixed(cx, &settings, vec![Arc::new(OutcomeFailure), codex.clone()]);
+    cx.run_until_parked();
+    let handle = cx.windows()[0];
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    // Claude failed with outcome id "shared-id", while Codex succeeded with the same id.
+    assert!(visible(cx, handle, "failure-Claude"));
+    assert!(
+        !visible(cx, handle, "focused-failure-Claude")
+            && !visible(cx, handle, "focused-failure-ChatGPT · Codex-shared-id"),
+        "a healthy Codex account must not inherit Claude's failure with the same account id"
+    );
+
+    // When Codex also becomes stale, the focused Codex panel must show Codex's failure, not Claude's earlier entry.
+    codex.set(None);
+    cx.update(SettingsHub::request_refresh);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    assert!(
+        !visible(cx, handle, "focused-failure-Claude"),
+        "focused Codex panel must not match Claude's failure"
+    );
+    assert!(
+        visible(cx, handle, "focused-failure-ChatGPT · Codex-shared-id"),
+        "focused Codex panel shows Codex's own failure"
+    );
+}
+
+#[gpui_kit::test]
 fn one_antigravity_connection_runs_at_a_time(cx: &mut TestAppContext) {
     let settings = TempSettings::new("antigravity-singleton", GEMINI_ACCOUNT);
     let fake = FakeGemini::default();

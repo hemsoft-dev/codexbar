@@ -1717,9 +1717,32 @@ impl Dashboard {
     /// one started from Settings. A CLI signs in one profile (`CODEX_HOME`, `GROK_HOME`, the GitHub CLI's folder), so
     /// a second console for it would sign in the same profile at once.
     fn waits_for(&self, suffix: &str, cli: codexbar_providers::cli_sign_in::Cli, cx: &gpui_kit::App) -> bool {
-        matches!(self.cli_sign_ins.get(suffix), Some(CliSignIn::Running(_)))
-            || self.cli_running.contains(&cli)
-            || crate::sign_in_help::is_running(cx, cli)
+        matches!(self.cli_sign_ins.get(suffix), Some(CliSignIn::Running(_))) || crate::sign_in_help::is_running(cx, cli)
+    }
+
+    fn begin_cli_sign_in(
+        &self,
+        suffix: &str,
+        cli: codexbar_providers::cli_sign_in::Cli,
+        cx: &mut gpui_kit::App,
+    ) -> bool {
+        !self.waits_for(suffix, cli, cx) && crate::sign_in_help::try_start(cx, cli)
+    }
+
+    fn finish_cli_sign_in(
+        &mut self,
+        cli: codexbar_providers::cli_sign_in::Cli,
+        suffix: String,
+        attempt: u64,
+        result: Result<(), codexbar_providers::cli_sign_in::CliSignInError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cli_running.remove(&cli);
+        match result {
+            Ok(()) => self.forget_cli_attempt(&suffix, attempt),
+            Err(error) => self.note_cli_failure(suffix, attempt, error),
+        }
+        cx.notify();
     }
 
     /// A failure row's CLI sign-in (#337): runs the CLI's own sign-in in its console window, then fetches the provider
@@ -1732,7 +1755,7 @@ impl Dashboard {
         let Some(crate::sign_in_help::Help::Cli { cli, .. }) = self.sign_in_help(failure, cx) else {
             return;
         };
-        if self.waits_for(&suffix, cli, cx) || !crate::sign_in_help::try_start(cx, cli) {
+        if !self.begin_cli_sign_in(&suffix, cli, cx) {
             return;
         }
         self.cli_attempts += 1;
@@ -1746,20 +1769,11 @@ impl Dashboard {
                 .background_executor()
                 .spawn(async move { service.sign_in(cli) })
                 .await;
+            // Its console has closed: clear app-wide state even if the dashboard entity/window closed while waiting,
+            // and trigger a full refresh when sign-in succeeded so adapters rebuild under the new identity.
+            cx.update(|cx| crate::sign_in_help::finish_cli(cx, cli, result.is_ok()));
             let _ = this.update(cx, |this, cx| {
-                // Its console has closed: the CLI can sign in again, from any row or from Settings.
-                this.cli_running.remove(&cli);
-                crate::sign_in_help::finish(cx, cli);
-                match result {
-                    Ok(()) => {
-                        this.forget_cli_attempt(&suffix, attempt);
-                        // Every provider: a CLI signed in under a new identity can be read by an adapter rebuilt
-                        // under that identity, which a retry of the old one would miss.
-                        SettingsHub::request_refresh(cx);
-                    }
-                    Err(error) => this.note_cli_failure(suffix, attempt, error),
-                }
-                cx.notify();
+                this.finish_cli_sign_in(cli, suffix, attempt, result, cx);
             });
         })
         .detach();
@@ -3569,7 +3583,7 @@ impl Dashboard {
         let provider = account.provider().display_name();
         self.failures
             .iter()
-            .find(|failure| failure.outcome.as_deref() == Some(id))
+            .find(|failure| failure.provider == provider && failure.outcome.as_deref() == Some(id))
             .or_else(|| {
                 self.failures
                     .iter()

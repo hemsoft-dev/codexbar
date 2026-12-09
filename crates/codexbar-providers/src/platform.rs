@@ -20,23 +20,32 @@ pub fn program_names(name: &str) -> Vec<String> {
 /// Folders searched after PATH, where CLI installers put programs. A desktop app started from Finder, Explorer or at
 /// login can get a minimal or stale PATH, so these are where its CLIs are still found.
 fn install_dirs() -> Vec<PathBuf> {
-    if cfg!(windows) {
-        return windows_install_dirs(
-            home_dir().as_deref(),
-            std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
-            std::env::var_os("APPDATA").as_deref().map(Path::new),
-            std::env::var_os("ProgramFiles").as_deref().map(Path::new),
-        );
+    #[cfg(windows)]
+    {
+        windows_install_dirs_from_env()
     }
-    let mut dirs: Vec<PathBuf> = home_dir()
-        .map(|home| vec![home.join(".local").join("bin"), home.join("bin")])
-        .unwrap_or_default();
-    dirs.extend(
-        ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"]
-            .into_iter()
-            .map(PathBuf::from),
-    );
-    dirs
+    #[cfg(not(windows))]
+    {
+        let mut dirs: Vec<PathBuf> = home_dir()
+            .map(|home| vec![home.join(".local").join("bin"), home.join("bin")])
+            .unwrap_or_default();
+        dirs.extend(
+            ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin"]
+                .into_iter()
+                .map(PathBuf::from),
+        );
+        dirs
+    }
+}
+
+#[cfg(windows)]
+fn windows_install_dirs_from_env() -> Vec<PathBuf> {
+    windows_install_dirs(
+        home_dir().as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref().map(Path::new),
+        std::env::var_os("APPDATA").as_deref().map(Path::new),
+        std::env::var_os("ProgramFiles").as_deref().map(Path::new),
+    )
 }
 
 /// Usual Windows CLI install folders, searched after PATH so a stale or truncated desktop PATH still finds native and
@@ -116,12 +125,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let program = Path::new(program.as_ref());
     #[cfg(windows)]
     {
-        let bare = program.components().count() == 1 && program.extension().is_none();
-        let resolved = bare
-            .then(|| find_program(&program.to_string_lossy()))
-            .flatten()
-            .unwrap_or_else(|| program.to_owned());
-        std::process::Command::new(resolved)
+        std::process::Command::new(resolve_windows_program(program))
     }
     #[cfg(not(windows))]
     {
@@ -136,6 +140,16 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
         }
         command
     }
+}
+
+/// Resolves a bare extensionless Windows CLI name through `find_program` so a stale Explorer PATH still finds CLIs
+/// in their usual install folders.
+#[cfg(windows)]
+fn resolve_windows_program(program: &Path) -> PathBuf {
+    let bare = program.components().count() == 1 && program.extension().is_none();
+    bare.then(|| find_program(&program.to_string_lossy()))
+        .flatten()
+        .unwrap_or_else(|| program.to_owned())
 }
 
 /// PATH for a CLI started from `dir`: that folder, this process's PATH, then the usual install folders, each once.
@@ -273,6 +287,17 @@ mod tests {
         ] {
             assert!(dirs.contains(&expected), "missing {}", expected.display());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_windows_program_leaves_paths_and_extensions_unchanged() {
+        let with_dir = Path::new(r"C:\tools\claude");
+        assert_eq!(resolve_windows_program(with_dir), with_dir);
+        let with_ext = Path::new("claude.exe");
+        assert_eq!(resolve_windows_program(with_ext), with_ext);
+        let missing = Path::new("codexbar-nonexistent-cli-test-bin");
+        assert_eq!(resolve_windows_program(missing), missing);
     }
 
     #[cfg(not(windows))]
