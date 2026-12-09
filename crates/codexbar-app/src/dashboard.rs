@@ -214,9 +214,9 @@ fn sign_in_counts(record: &str, cx: &gpui_kit::App) -> SignInCounts {
 }
 
 /// What a failure row says about its sign-in (#337), under the provider's own message.
-fn note(suffix: &str, text: SharedString, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
+fn note(prefix: &str, suffix: &str, text: SharedString, cx: &gpui_kit::App) -> gpui_kit::AnyElement {
     div()
-        .id(SharedString::from(format!("cli-note-{suffix}")))
+        .id(SharedString::from(format!("{prefix}cli-note-{suffix}")))
         .role(Role::Note)
         .test_support()
         .aria_label(text.clone())
@@ -1503,7 +1503,7 @@ impl Dashboard {
 
     /// The row's sign-in buttons (#337), before Open settings: CodexBar's own sign-in; or the CLI's sign-in, its
     /// instructions and CodexBar's sign-in instead; or just the switch.
-    fn sign_in_controls(&self, failure: &Failure, cx: &Context<Self>) -> Vec<gpui_kit::AnyElement> {
+    fn sign_in_controls(&self, failure: &Failure, prefix: &str, cx: &Context<Self>) -> Vec<gpui_kit::AnyElement> {
         use crate::sign_in_help::Help;
         let Some(help) = self.sign_in_help(failure, cx) else {
             return Vec::new();
@@ -1513,7 +1513,7 @@ impl Dashboard {
         let switch = |record_held: bool| {
             record_held.then(|| {
                 let key = key.clone();
-                Button::new(SharedString::from(format!("switch-sign-in-{suffix}")))
+                Button::new(SharedString::from(format!("{prefix}switch-sign-in-{suffix}")))
                     .label("Use CodexBar's sign-in…")
                     .accessibility_label(format!("Use CodexBar's sign-in for {}", failure.name()))
                     .small()
@@ -1523,11 +1523,18 @@ impl Dashboard {
             })
         };
         match help {
-            Help::Managed { kind, .. } => {
+            Help::Managed { kind, record } => {
                 let key = key.clone();
+                let hub = SettingsHub::global(cx);
+                let connected = hub
+                    .settings()
+                    .accounts()
+                    .iter()
+                    .find(|a| a.id == record)
+                    .is_some_and(|account| kind.signed_in(hub, account));
                 vec![
-                    Button::new(SharedString::from(format!("sign-in-{suffix}")))
-                        .label(crate::sign_in_help::managed_label(kind))
+                    Button::new(SharedString::from(format!("{prefix}sign-in-{suffix}")))
+                        .label(crate::sign_in_help::managed_label(kind, connected))
                         .accessibility_label(format!("Sign in to {}", failure.name()))
                         .small()
                         .primary()
@@ -1536,10 +1543,10 @@ impl Dashboard {
                 ]
             }
             Help::Cli { cli, switch: record } => {
-                let running = self.waits_for(&suffix, cli);
+                let running = self.waits_for(&suffix, cli, cx);
                 let sign_in = {
                     let key = key.clone();
-                    Button::new(SharedString::from(format!("cli-sign-in-{suffix}")))
+                    Button::new(SharedString::from(format!("{prefix}cli-sign-in-{suffix}")))
                         .label(if running {
                             format!("Waiting for {}…", cli.name())
                         } else {
@@ -1554,7 +1561,7 @@ impl Dashboard {
                         .into_any_element()
                 };
                 let docs = cli.docs().map(|url| {
-                    Button::new(SharedString::from(format!("cli-docs-{suffix}")))
+                    Button::new(SharedString::from(format!("{prefix}cli-docs-{suffix}")))
                         .label("How to sign in")
                         .accessibility_label(format!("How to sign in to {}", cli.name()))
                         .small()
@@ -1573,7 +1580,7 @@ impl Dashboard {
 
     /// Under the row's message (#337): what happened when a CLI's sign-in didn't sign in, with a link to get the CLI
     /// when it isn't installed.
-    fn sign_in_note(&self, failure: &Failure, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+    fn sign_in_note(&self, failure: &Failure, prefix: &str, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
         // Only under a sign-in failure: a note left from an earlier attempt never shows under another kind.
         if !failure.sign_in {
             return None;
@@ -1581,7 +1588,7 @@ impl Dashboard {
         let suffix = failure.element_suffix();
         let error = match self.cli_sign_ins.get(&suffix)? {
             CliSignIn::Failed(error) => error,
-            CliSignIn::Notice(notice) => return Some(note(&suffix, notice.clone(), cx)),
+            CliSignIn::Notice(notice) => return Some(note(prefix, &suffix, notice.clone(), cx)),
             CliSignIn::Running(_) | CliSignIn::Dialog { .. } => return None,
         };
         let Some(crate::sign_in_help::Help::Cli { cli, .. }) = self.sign_in_help(failure, cx) else {
@@ -1595,9 +1602,9 @@ impl Dashboard {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(note(&suffix, text.into(), cx))
+                .child(note(prefix, &suffix, text.into(), cx))
                 .children(install.map(|url| {
-                    Button::new(SharedString::from(format!("cli-install-{suffix}")))
+                    Button::new(SharedString::from(format!("{prefix}cli-install-{suffix}")))
                         .label(format!("Get {}", cli.name().trim_start_matches("the ")))
                         .small()
                         .ghost()
@@ -1706,11 +1713,36 @@ impl Dashboard {
         self.cli_sign_ins.retain(|suffix, _| rows.contains(suffix));
     }
 
-    /// Whether the row with buttons ending in `suffix` waits for `cli`'s sign-in: its own, or another row's (#343). A CLI
-    /// signs in one profile (`CODEX_HOME`, `GROK_HOME`, the GitHub CLI's folder), so a second console for it, from a
-    /// row that came back under another id or from another of its accounts, would sign in the same profile at once.
-    fn waits_for(&self, suffix: &str, cli: codexbar_providers::cli_sign_in::Cli) -> bool {
-        matches!(self.cli_sign_ins.get(suffix), Some(CliSignIn::Running(_))) || self.cli_running.contains(&cli)
+    /// Whether the row with buttons ending in `suffix` waits for `cli`'s sign-in: its own, another row's (#343), or
+    /// one started from Settings. A CLI signs in one profile (`CODEX_HOME`, `GROK_HOME`, the GitHub CLI's folder), so
+    /// a second console for it would sign in the same profile at once.
+    fn waits_for(&self, suffix: &str, cli: codexbar_providers::cli_sign_in::Cli, cx: &gpui_kit::App) -> bool {
+        matches!(self.cli_sign_ins.get(suffix), Some(CliSignIn::Running(_))) || crate::sign_in_help::is_running(cx, cli)
+    }
+
+    fn begin_cli_sign_in(
+        &self,
+        suffix: &str,
+        cli: codexbar_providers::cli_sign_in::Cli,
+        cx: &mut gpui_kit::App,
+    ) -> bool {
+        !self.waits_for(suffix, cli, cx) && crate::sign_in_help::try_start(cx, cli)
+    }
+
+    fn finish_cli_sign_in(
+        &mut self,
+        cli: codexbar_providers::cli_sign_in::Cli,
+        suffix: String,
+        attempt: u64,
+        result: Result<(), codexbar_providers::cli_sign_in::CliSignInError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cli_running.remove(&cli);
+        match result {
+            Ok(()) => self.forget_cli_attempt(&suffix, attempt),
+            Err(error) => self.note_cli_failure(suffix, attempt, error),
+        }
+        cx.notify();
     }
 
     /// A failure row's CLI sign-in (#337): runs the CLI's own sign-in in its console window, then fetches the provider
@@ -1723,7 +1755,7 @@ impl Dashboard {
         let Some(crate::sign_in_help::Help::Cli { cli, .. }) = self.sign_in_help(failure, cx) else {
             return;
         };
-        if self.waits_for(&suffix, cli) {
+        if !self.begin_cli_sign_in(&suffix, cli, cx) {
             return;
         }
         self.cli_attempts += 1;
@@ -1737,19 +1769,11 @@ impl Dashboard {
                 .background_executor()
                 .spawn(async move { service.sign_in(cli) })
                 .await;
+            // Its console has closed: clear app-wide state even if the dashboard entity/window closed while waiting,
+            // and trigger a full refresh when sign-in succeeded so adapters rebuild under the new identity.
+            cx.update(|cx| crate::sign_in_help::finish_cli(cx, cli, result.is_ok()));
             let _ = this.update(cx, |this, cx| {
-                // Its console has closed: the CLI can sign in again, from any row.
-                this.cli_running.remove(&cli);
-                match result {
-                    Ok(()) => {
-                        this.forget_cli_attempt(&suffix, attempt);
-                        // Every provider: a CLI signed in under a new identity can be read by an adapter rebuilt
-                        // under that identity, which a retry of the old one would miss.
-                        SettingsHub::request_refresh(cx);
-                    }
-                    Err(error) => this.note_cli_failure(suffix, attempt, error),
-                }
-                cx.notify();
+                this.finish_cli_sign_in(cli, suffix, attempt, result, cx);
             });
         })
         .detach();
@@ -3553,6 +3577,127 @@ impl Dashboard {
             })
     }
 
+    /// The active failure belonging to `account`, if its latest fetch failed.
+    fn failure_for(&self, account: &AccountSnapshot) -> Option<&Failure> {
+        let id = account.id().as_str();
+        let provider = account.provider().display_name();
+        self.failures
+            .iter()
+            .find(|failure| failure.provider == provider && failure.outcome.as_deref() == Some(id))
+            .or_else(|| {
+                self.failures
+                    .iter()
+                    .find(|failure| failure.provider == provider && failure.account.as_deref() == Some(id))
+            })
+            .or_else(|| {
+                self.failures.iter().find(|failure| {
+                    failure.provider == provider && failure.account.is_none() && failure.outcome.is_none()
+                })
+            })
+    }
+
+    /// A warning strip with reconnect/sign-in actions, shared by the top failure list (`prefix = ""`) and the focused
+    /// account panel (`prefix = "focused-"`).
+    fn render_failure_strip(
+        &self,
+        failure: &Failure,
+        prefix: &str,
+        headline: Option<String>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let focused = headline.is_some();
+        let suffix = failure.element_suffix();
+        let message = headline.unwrap_or_else(|| failure.message.clone());
+        h_flex()
+            .id(SharedString::from(format!("{prefix}failure-{suffix}")))
+            .test_support()
+            .aria_label(message.clone())
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .px_3()
+            .py_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(if focused { cx.theme().warning } else { cx.theme().border })
+            .text_sm()
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .small()
+                    .text_color(cx.theme().warning),
+            )
+            .when(!focused, |this| this.child(div().font_semibold().child(failure.name())))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(message)
+                    .children(self.sign_in_note(failure, prefix, cx)),
+            )
+            .children(self.sign_in_controls(failure, prefix, cx))
+            .when(failure.sign_in, |this| {
+                let key = failure.key();
+                this.child(
+                    Button::new(SharedString::from(format!("{prefix}fix-{suffix}")))
+                        .label("Open settings")
+                        .accessibility_label(format!("Open settings for {}", failure.name()))
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_settings_for(&key, window, cx))),
+                )
+            })
+            .child({
+                let provider = failure.provider;
+                let account = failure.account.clone();
+                Button::new(SharedString::from(format!("{prefix}retry-{suffix}")))
+                    .label("Retry")
+                    .accessibility_label(format!("Retry {}", failure.name()))
+                    .small()
+                    .outline()
+                    .loading(self.loading)
+                    .on_click(cx.listener(move |this, _, _, cx| this.retry(provider, account.clone(), cx)))
+            })
+            .into_any_element()
+    }
+
+    /// Shows the focused account's stale/failed status with direct reconnect actions right inside its detail panel.
+    fn render_focused_failure(&self, account: &AccountSnapshot, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if let Some(failure) = self.failure_for(account) {
+            let headline = if self.placeholders.contains(account.id().as_str()) {
+                failure.message.clone()
+            } else {
+                format!(
+                    "Last known usage ({}). {}",
+                    format::age_label(account.fetched_at(), self.now),
+                    failure.message
+                )
+            };
+            return Some(self.render_failure_strip(failure, "focused-", Some(headline), cx));
+        }
+        (account.provider() == Provider::MuseCode)
+            .then(|| self.states.get(account.id().as_str()))
+            .flatten()
+            .and_then(|state| match state {
+                AccountState::Failed(error) => Some(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(format!("Last known allowance. {error}"))
+                        .into_any_element(),
+                ),
+                AccountState::Unavailable(error) => Some(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(error.clone())
+                        .into_any_element(),
+                ),
+                _ => None,
+            })
+    }
+
     fn render_usage(&self, ring: &crate::ring_size::RingControl, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let focused = self.focused();
         let cards = focused
@@ -3590,23 +3735,7 @@ impl Dashboard {
                 .child(self.group_controls(account, cx))
                 .children(crate::alert_details::alert_details(&details, self.now, cx))
                 .children(crate::focus_cards::subscription_note(account, self.now, cx))
-                .children(
-                    (account.provider() == Provider::MuseCode)
-                        .then(|| self.states.get(account.id().as_str()))
-                        .flatten()
-                        .and_then(|state| match state {
-                            AccountState::Failed(error) => Some(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().warning)
-                                    .child(format!("Last known allowance. {error}")),
-                            ),
-                            AccountState::Unavailable(error) => {
-                                Some(div().text_sm().text_color(cx.theme().warning).child(error.clone()))
-                            }
-                            _ => None,
-                        }),
-                )
+                .children(self.render_focused_failure(account, cx))
                 .children(crate::focus_cards::metric_list(account, self.now, cx))
                 // What the provider said besides numbers (#75), kept with last-good usage.
                 .children(
@@ -3632,55 +3761,10 @@ impl Dashboard {
                 }))
         });
 
-        let failures = self.failures.iter().map(|failure| {
-            h_flex()
-                .gap_2()
-                .items_center()
-                .px_3()
-                .py_2()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(cx.theme().border)
-                .text_sm()
-                .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .small()
-                        .text_color(cx.theme().warning),
-                )
-                .child(div().font_semibold().child(failure.name()))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(failure.message.clone())
-                        .children(self.sign_in_note(failure, cx)),
-                )
-                .children(self.sign_in_controls(failure, cx))
-                .when(failure.sign_in, |this| {
-                    let key = failure.key();
-                    this.child(
-                        Button::new(SharedString::from(format!("fix-{}", failure.element_suffix())))
-                            .label("Open settings")
-                            .accessibility_label(format!("Open settings for {}", failure.name()))
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_settings_for(&key, window, cx))),
-                    )
-                })
-                .child({
-                    let provider = failure.provider;
-                    let account = failure.account.clone();
-                    Button::new(SharedString::from(format!("retry-{}", failure.element_suffix())))
-                        .label("Retry")
-                        .accessibility_label(format!("Retry {}", failure.name()))
-                        .small()
-                        .outline()
-                        .loading(self.loading)
-                        .on_click(cx.listener(move |this, _, _, cx| this.retry(provider, account.clone(), cx)))
-                })
-        });
+        let failures = self
+            .failures
+            .iter()
+            .map(|failure| self.render_failure_strip(failure, "", None, cx));
         if self.accounts.is_empty() {
             return v_flex()
                 .flex_1()
