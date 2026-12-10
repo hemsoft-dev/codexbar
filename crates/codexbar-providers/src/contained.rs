@@ -2947,24 +2947,32 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
         );
     }
 
-    // SFL round 3 on #365: CodexBar is gone, the terminate signal went late, and every lookup of the CLI after it never
-    // answers: the settle's last kill try is stuck, but the settle still quits within its 10 s, so its heartbeat stops
-    // and the wait ends, the CLI left running as nothing can tell it is still the CLI.
+    // SFL round 3 on #365: CodexBar is gone, the terminate signal went late, and every worker lookup of the CLI after
+    // it never answers: the settle's last kill try is stuck, but the settle still quits within its 36-tick (18 s)
+    // finish bound, so its heartbeat stops and the wait ends, the CLI left running as nothing can tell it is still the
+    // CLI. Limiting the fake `ps` stall to worker lookups (`$a != $g`) keeps `busy()`'s own foreground check out of
+    // the 90 s sleep if `stopping.term` lands before the initial 30-try loop ends.
     #[test]
     fn a_settle_s_last_kill_try_stuck_in_a_lookup_still_lets_it_quit() {
+        let ps_lines = format!(
+            "case \"$*\" in *\"ppid= -o stat=\"*)\n{FROM_A_TRY}if [ \"$a\" != \"$g\" ]; then\n  [ -f \"$0.failed\" ] || {{ echo > \"$0.failed\"; exit 2; }}\n  if [ -d \"${{KILLED%.killed}}.term\" ]; then\n    echo $$ > \"$0.hung.$$.tmp\" && mv \"$0.hung.$$.tmp\" \"$0.hung\"\n    exec sleep 90\n  fi\nfi ;;\nesac"
+        );
+        let fakes = [("ps", ps_lines.as_str())];
         let look = Look {
             before: "exit 3",
-            fakes: &[(
-                "ps",
-                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.failed\" ] || { echo > \"$0.failed\"; exit 2; }; [ ! -d \"${KILLED%.killed}.term\" ] || exec sleep 60 ;; esac",
-            )],
+            fakes: &fakes,
             app_gone: true,
             ..Look::default()
         };
         let stop = stop_with_stalled_look("stuck-finish", STUBBORN, look);
         assert!(stop.cli_started, "the CLI ran");
+        assert_eq!(
+            stop.hung,
+            Some(false),
+            "a kill lookup stalled and quit stopped it before returning"
+        );
         assert!(
-            stop.waited < Duration::from_secs(40),
+            stop.waited < Duration::from_secs(60),
             "the settle quit though its kill try was stuck: {:?}",
             stop.waited
         );
