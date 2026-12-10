@@ -2562,17 +2562,19 @@ n=0; while [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done"#,
     // CLI 5 s later, so the wait ends long before the settle's lookup answers.
     #[test]
     fn a_settle_stuck_sending_the_terminate_signal_doesn_t_hold_the_heartbeat() {
+        let ps_lines = format!(
+            "case \"$*\" in *\"ppid= -o stat=\"*)\n{FROM_A_TRY}if [ \"$b\" = \"$g\" ] && [ ! -f \"$0.hung\" ]; then\n  echo $$ > \"$0.hung.$$.tmp\" && mv \"$0.hung.$$.tmp\" \"$0.hung\"\n  exec sleep 50\nfi ;;\nesac"
+        );
+        let fakes = [("ps", ps_lines.as_str())];
         let look = Look {
             before: "exit 3",
-            fakes: &[(
-                "ps",
-                "case \"$*\" in *\"ppid= -o stat=\"*) [ -f \"$0.hung\" ] || { echo > \"$0.hung\"; exec sleep 50; } ;; esac",
-            )],
+            fakes: &fakes,
             ..Look::default()
         };
         let stop = stop_with_stalled_look("stuck-terminate", STUBBORN, look);
         assert!(stop.cli_started, "the CLI ran");
         assert!(!stop.cli_running, "the CLI was killed");
+        assert_eq!(stop.hung, Some(false), "the settle try stalled and quit stopped it");
         assert!(
             stop.waited < Duration::from_secs(40),
             "the heartbeat killed the CLI while the try was stuck: {:?}",
