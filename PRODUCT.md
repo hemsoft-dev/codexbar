@@ -13,8 +13,7 @@ GPUI's own drawing.
 ## Stack
 
 Rust workspace in this repository: a provider and refresh core, auth with Windows Credential Manager, a SQLite history
-store, and a GPUI + gpui-kit app. It replaces the current C#/WPF/.NET 9 app, which keeps shipping until the Rust app
-reaches parity. Decided by Franz on 2026-10-06.
+store, and a GPUI + gpui-kit app. It replaced the retired C#/WPF/.NET 9 app. Decided by Franz on 2026-10-06.
 
 ## Users
 
@@ -74,7 +73,7 @@ so it shows your whole AI usage across tools, not one vendor's view.
 
 ## Evidence on Hand
 
-- Real provider data shapes come from `src/CodexBar.Core/Providers/*` and the codexbar-ios providers
+- Real provider data shapes come from `crates/codexbar-providers/src/*` and the codexbar-ios providers
   (`D:\github\HemSoft\codexbar-ios\CodexBarIOS\Services`).
 - There are no real screenshots of live accounts for design work. Mockups use synthetic, labeled data. Never invent
   provider prices, plan names or quota sizes as facts.

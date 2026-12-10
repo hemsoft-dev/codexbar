@@ -183,6 +183,3 @@ function. It then adds an uncovered CC-6 function, verifies the independently
 recomputed CRAP 42 and requires the configured gate to reject it. Test helpers
 must be absent from production totals. Malformed metrics and cleanup failures
 also have regression coverage.
-
-[`TEST-METRICS.md`](../TEST-METRICS.md) is the historical retired C# snapshot;
-none of its percentages or mutation scores describes this Rust product.

@@ -24,9 +24,8 @@ approval or status requirement. Never bypass the ruleset or admin enforcement.
 
 ## Quality Gates
 
-The Rust app (`crates/`) is the product; the C# / WPF app under `src/` is retired (2026-10-09). All changes must pass
-these gates before merge. The pre-commit hook runs 1, 2 and 4; the `rust` CI job runs 1 to 4 on Windows, macOS and
-Ubuntu:
+The Rust app (`crates/`) is the product. All changes must pass these gates before merge. The pre-commit hook runs 1, 2
+and 4; the `rust` CI job runs 1 to 4 on Windows, macOS and Ubuntu:
 
 1. **Format** — `cargo fmt --all --check` clean
 2. **Lint** — `cargo clippy --workspace --all-targets --locked -- -D warnings` clean
@@ -42,11 +41,9 @@ The other required checks in [the ruleset](.github/rulesets/main.json) run only 
   ([docs/RUST_MUTATION_TESTING.md](docs/RUST_MUTATION_TESTING.md)).
 - **`security-scan`** — secret and Miasma scans plus a locked Rust advisory scan
   ([docs/RUST_DEPENDENCY_SECURITY.md](docs/RUST_DEPENDENCY_SECURITY.md)).
-- **`build`** — Markdown lint (`npm run lint:md`), the npm audit, the CI workflow and Copilot Metrics script tests, and
-  the retired C# gates when [the CI input selection](docs/CI_INPUTS.md) picks them.
+- **`build`** — Markdown lint (`npm run lint:md`), the npm audit, and the CI workflow and Copilot Metrics script tests.
 
-There is no single local command for every gate. `npm run perfection:audit:retired-csharp` checks only the retired
-C# app (see below); it runs no Rust gate.
+There is no single local command for every gate.
 
 ## Project Structure
 
@@ -59,7 +56,6 @@ crates/
   codexbar-app/           # GPUI dashboard and tray host (binary `codexbar`)
   codexbar-metrics/       # Build-time tooling for the rust-metrics gate; never shipped
 scripts/                  # CI, security, metrics and maintenance scripts; their tests are in scripts/tests/
-src/                      # Retired C# / WPF app (see "Retired C# app")
 ```
 
 ## Rust Conventions
@@ -84,60 +80,3 @@ src/                      # Retired C# / WPF app (see "Retired C# app")
 - Conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`
 - One logical change per commit
 - No merge conflict markers committed
-
-## Retired C# app
-
-This section applies only to changes under `src/` (or to C# project files). Such changes must also pass the C#
-gates: `dotnet build` with zero warnings, `dotnet format --verify-no-changes`, `dotnet test`, coverage at or above
-the current threshold, and `dotnet list package --vulnerable` clean. The pre-commit hook runs them when C# files
-change, and CI's `build` job when its input selection picks them. Some `CodexBar.App.Tests` create WPF windows, so run
-`dotnet test` only where that can't disturb a desktop.
-
-`npm run perfection:audit:retired-csharp` runs these gates together with CRAP scoring and Markdown lint. It first
-deletes the ignored coverage output (`TestResults/`, `CoverageReport/`) and stale WPF temporary files. If the
-repo-local Debug `CodexBar.App` is running, it says so and exits with code 2 without touching the process; close the
-app and run it again.
-
-### C# conventions
-
-- **C# 12/13** with primary constructors where appropriate
-- **File-scoped namespaces**
-- **Implicit usings** enabled
-- **Nullable reference types** enabled
-- `using` directives **inside** the file-scoped namespace (immediately after `namespace …;`)
-- Async methods suffixed with `Async`
-- Private fields prefixed with `_`
-
-### C# structure
-
-```text
-src/
-  CodexBar.Core/        # Provider abstractions, models, services
-  CodexBar.App/         # WPF system tray app
-  CodexBar.Core.Tests/  # Unit tests for Core
-  CodexBar.App.Tests/   # Unit and window tests for the app
-```
-
-### C# testing
-
-- xUnit + NSubstitute
-- Name tests `[Method]_[Condition]_[ExpectedResult]`
-- Cover both success and failure paths for providers
-- Mock `IHttpClientFactory` and `ISettingsService`
-
-### CRAP Score Exclusions
-
-Source-generated code is excluded from CRAP analysis. Specifically:
-
-- **`[GeneratedRegex]` methods** — The regex source generator produces `TryMatchAtCurrentPosition`
-  runners with CC ≈ 56. These are optimized state machines with unreachable backtracking branches.
-  They cannot be refactored (they're auto-generated) and cannot be fully branch-covered.
-- **Any `*.g.cs` file** — All source-generator output is excluded from both coverage collection
-  and CRAP scoring.
-
-When running coverage or CRAP analysis, always use:
-
-```powershell
-dotnet test --collect:"XPlat Code Coverage" --settings src/CodexBar.Core.Tests/coverage.runsettings
-reportgenerator -reports:"**/coverage.cobertura.xml" -targetdir:CoverageReport -reporttypes:JsonSummary -filefilters:"-**/*.g.cs;-**/GeneratedRegex*.cs"
-```

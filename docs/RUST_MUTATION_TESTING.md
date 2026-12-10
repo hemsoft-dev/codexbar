@@ -109,6 +109,3 @@ CI retains `artifacts/rust-mutations/` for 14 days, even when qualification fail
 [producer report layout](https://mutants.rs/mutants-out.html) describe the raw
 evidence. The wrapper also rejects incomplete results even when a process
 returns zero.
-
-[TEST-METRICS.md](../TEST-METRICS.md) is a historical C# snapshot. Its Stryker
-score is separate and does not measure these Rust assertions.
