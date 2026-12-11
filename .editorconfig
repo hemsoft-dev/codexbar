@@ -6,10 +6,6 @@ end_of_line = crlf
 insert_final_newline = true
 trim_trailing_whitespace = true
 
-[*.{cs,csproj,sln,slnx}]
-indent_style = space
-indent_size = 4
-
 [*.{json,yml,yaml,xml}]
 indent_style = space
 indent_size = 2
@@ -19,18 +15,3 @@ end_of_line = lf
 
 [*.md]
 trim_trailing_whitespace = false
-
-[*.cs]
-dotnet_diagnostic.SA1309.severity = none
-dotnet_diagnostic.SA1633.severity = none
-
-# C# style rules
-csharp_using_directive_placement = inside_namespace:error
-dotnet_sort_system_directives_first = true
-csharp_new_line_before_open_brace = all
-csharp_new_line_before_else = true
-csharp_new_line_before_catch = true
-csharp_new_line_before_finally = true
-csharp_indent_case_contents = true
-csharp_indent_switch_labels = true
-csharp_indent_braces = false

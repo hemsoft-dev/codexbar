@@ -32,8 +32,8 @@ alone, and tests. That check builds the app without dev-dependency features such
 as gpui-kit's `test-support`, which Clippy and the tests unify into it, so a PR
 whose production code compiles only with test support fails every platform check
 without running Package. `rust-metrics` is the
-strict regression gate. `build` also runs Markdown, workflow regression, npm audit,
-and shared script checks. It selects the retired C# gates only when their inputs change.
+strict regression gate. `build` runs Markdown, workflow regression, npm audit,
+and shared script checks unconditionally.
 
 The [Package workflow](../.github/workflows/package.yml) is path filtered.
 `msix`, `macos-app`, and `linux-deb` are not unconditional required contexts:

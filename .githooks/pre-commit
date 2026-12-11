@@ -1,7 +1,6 @@
 #!/bin/sh
 # CodexBar pre-commit hook
-# Runs the Rust app's quality gates before allowing a commit. The retired C# / WPF app's gates (format, build,
-# tests) run only when the commit touches its files, so its desktop UI Automation tests don't gate Rust work.
+# Runs the Rust app's quality gates before allowing a commit.
 
 set -e
 
@@ -26,16 +25,5 @@ cargo clippy --workspace --all-targets --locked --quiet -- -D warnings
 
 echo "  → Running Rust tests..."
 cargo test --workspace --locked --quiet
-
-if git diff --cached --name-only | grep -Eq '^src/|\.(cs|csproj|sln|slnx|props|targets|xaml)$|(^|/)(\.editorconfig|stylecop\.json|global\.json|nuget\.config)$'; then
-    echo "  → C# files changed: checking formatting..."
-    dotnet format --verify-no-changes
-
-    echo "  → Building..."
-    dotnet build --no-restore
-
-    echo "  → Running tests..."
-    dotnet test --no-build
-fi
 
 echo "✅ All pre-commit checks passed!"
