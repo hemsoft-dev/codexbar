@@ -1600,9 +1600,11 @@ mod tests {
         }
         std::fs::write(&release, "").unwrap();
         shell.wait().unwrap();
-        // It ended with the survivor rather than after the 3 s (SFL round 6 on #347): timed between the release file
-        // and the script's `ended` mark, so a test thread scheduled late doesn't count (SFL round 4 on #352). A script
-        // that ended before the release didn't wait for the survivor, however late this thread ran (#354).
+        // It ended with the survivor rather than after the 30-try cap (SFL round 6 on #347): timed between the release
+        // file and the script's `ended` mark, so a test thread scheduled late doesn't count (SFL round 4 on #352). A
+        // script that ended before the release didn't wait for the survivor, however late this thread ran (#354). Two
+        // quiet `busy()` scans plus `quit()`'s heartbeat teardown take ~0.75 s idle and ~1.4-1.5 s under loaded 3-vCPU
+        // macOS CI, while running out the 30-try cap takes >3.8 s after the 1.5 s release even on idle hardware.
         let written = |path: &Path| path.metadata().and_then(|meta| meta.modified()).unwrap();
         let ended = written(&dir.join("ended")).duration_since(written(&release));
         let running = runs(&survivor);
@@ -1614,7 +1616,7 @@ mod tests {
             panic!("the script ended before the survivor was released");
         };
         assert!(
-            ended < Duration::from_millis(1200),
+            ended < Duration::from_millis(2500),
             "ended with the survivor: {ended:?}"
         );
         assert!(!running, "the survivor ended before the closed terminal was reported");
