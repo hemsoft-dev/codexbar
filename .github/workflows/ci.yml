@@ -28,7 +28,15 @@ jobs:
         shell: pwsh
         run: ./scripts/Invoke-SecurityScan.ps1
 
+      - name: Cache cargo-audit
+        id: cargo-audit-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit.exe
+          key: cargo-audit-${{ runner.os }}-${{ hashFiles('scripts/rust-audit-version.txt') }}
+
       - name: Install Rust advisory scanner
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           rustup show active-toolchain
@@ -135,6 +143,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      METRICS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -150,13 +160,29 @@ jobs:
       - name: Install pinned Rust metrics tools
         run: python3 scripts/rust-metrics.py install
 
+      # After the pinned nightly is active, so the cache key follows that compiler rather than stable.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
       - name: Test production scope and regression gate
         run: python3 scripts/tests/test_rust_metrics.py
 
+      - name: Restore base metrics
+        id: base-metrics-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/rust-metrics/base
+          key: rust-metrics-base-${{ env.METRICS_BASE }}-${{ hashFiles('scripts/rust-metrics.py', 'scripts/rust-metrics-tools.json', 'crates/codexbar-metrics/**', 'Cargo.lock') }}
+
       - name: Measure base and candidate, then gate regressions
-        env:
-          METRICS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python3 scripts/rust-metrics.py ci --base "$METRICS_BASE"
+        run: python3 scripts/rust-metrics.py ci --base "$METRICS_BASE" --target "$GITHUB_WORKSPACE/target"
+
+      - name: Save base metrics
+        if: always() && steps.base-metrics-cache.outputs.cache-hit != 'true' && hashFiles('artifacts/rust-metrics/base/metrics.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/rust-metrics/base
+          key: rust-metrics-base-${{ env.METRICS_BASE }}-${{ hashFiles('scripts/rust-metrics.py', 'scripts/rust-metrics-tools.json', 'crates/codexbar-metrics/**', 'Cargo.lock') }}
 
       - name: Publish Rust metrics summary
         if: always()

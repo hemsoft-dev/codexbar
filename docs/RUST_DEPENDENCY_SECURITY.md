@@ -10,11 +10,13 @@ scans; see [GitHub security features](#github-security-features).
 
 The scanner version is pinned in
 [`scripts/rust-audit-version.txt`](../scripts/rust-audit-version.txt).
-CI installs that exact version with its own locked dependency graph and checks
-the executable's reported version before scanning. The scanner fetches the
-current [RustSec database](https://github.com/RustSec/advisory-db); stale database
-and fetch failures fail the job. The JSON report records its exact database
-commit, rather than pretending that a scanner pin also freezes advisories.
+CI restores a cached `cargo-audit` binary for that pin when one exists, and
+otherwise installs that exact version with its own locked dependency graph.
+The scan checks the executable's reported version before scanning. The scanner
+fetches the current [RustSec database](https://github.com/RustSec/advisory-db);
+stale database and fetch failures fail the job. The JSON report records its
+exact database commit, rather than pretending that a scanner pin also freezes
+advisories.
 
 ## Run locally
 

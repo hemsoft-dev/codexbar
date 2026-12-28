@@ -11,6 +11,7 @@ import platform
 import re
 import selectors
 import shlex
+import shutil
 import stat
 import time
 import subprocess
@@ -694,8 +695,57 @@ def write_summary(report, path):
     path.write_text("\n".join(rows) + "\n")
 
 
+def host_id():
+    return platform.system() + "/" + platform.machine()
+
+
+def compiler_id():
+    return subprocess.check_output(["rustc", "+" + PINS["toolchain"], "-vV"], text=True).strip()
+
+
+def restored_base(output, base_sha):
+    """Return a cached base report when it matches this commit, pins, host and compiler."""
+    path = output / "base" / "metrics.json"
+    if not path.is_file():
+        return None
+    try:
+        report = read_json(path)
+        validate(report)
+        if (report.get("commit") != base_sha or report.get("pins") != PINS
+                or report.get("host") != host_id() or report.get("compiler") != compiler_id()
+                or "test_run" not in report):
+            return None
+        return report
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def write_gate(output, base, candidate, failures):
+    (output / "gate.json").write_text(json.dumps({
+        "base": base["commit"], "candidate": candidate["commit"],
+        "base_test_run": base["test_run"], "failures": failures,
+    }, indent=2) + "\n")
+
+
 def ci(root, output, target, base_sha):
-    output.mkdir(parents=True, exist_ok=False)
+    reused = None
+    if output.exists():
+        extra = {entry.name for entry in output.iterdir()} - {"base"}
+        if extra:
+            raise ValueError(f"Evidence directory must be new and empty: {output}")
+        reused = restored_base(output, base_sha)
+        if reused is None and (output / "base").exists():
+            shutil.rmtree(output / "base")
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+    if reused is not None:
+        print(f"Reusing cached base metrics for {base_sha}", flush=True)
+        candidate = collect(root, output / "candidate", target)
+        failures = compare(reused, candidate)
+        write_gate(output, reused, candidate, failures)
+        if failures:
+            raise ValueError("\n".join(failures))
+        return
     # Never recursively delete a registered worktree after a failed Git removal.
     temp = Path(tempfile.mkdtemp(prefix="codexbar-metrics-"))
     base_root = temp / "base"
@@ -705,7 +755,7 @@ def ci(root, output, target, base_sha):
         base = collect(base_root, output / "base", target, tolerate_test_failure=True)
         candidate = collect(root, output / "candidate", target)
         failures = compare(base, candidate)
-        (output / "gate.json").write_text(json.dumps({"base": base["commit"], "candidate": candidate["commit"], "base_test_run": base["test_run"], "failures": failures}, indent=2) + "\n")
+        write_gate(output, base, candidate, failures)
         if failures:
             raise ValueError("\n".join(failures))
     except BaseException as error:
