@@ -4,6 +4,11 @@ CI's `rust-metrics` job measures the Rust product and compares the pull
 request's fixed base and head revisions on the same Ubuntu runner. Pushes
 compare the previous and new main commits. This is ordinary CI, with read-only
 repository permissions and no scheduled audit or external analysis service.
+The job caches Cargo builds after the pinned nightly is installed. It also
+restores a previous base measurement when the base commit, metrics tool pins,
+complexity adapter, lockfile, host and compiler still match, then measures
+only the candidate. A stale or incomplete cache is discarded and the base is
+measured again.
 
 ## Base test failure fallback
 
@@ -170,12 +175,14 @@ python3 scripts/rust-metrics.py collect --output /tmp/new-rust-metrics
 python3 scripts/rust-metrics.py ci --base FULL_BASE_SHA --output /tmp/new-rust-comparison
 ```
 
-Output directories must be new and empty. Each run uses fresh workspace
-profiles, a fixed Git revision and source hashes. Collection failures cannot
-reuse a prior report. Raw LLVM JSON, LCOV, AST spans, source hashes, compiler
-version, per-function results and logs are uploaded in the `rust-metrics`
-artifact for 14 days. The job summary lists line/branch totals and the worst
-30 CRAP values. Base and candidate measurements remain separate.
+Output directories must be new and empty, except that CI may restore a
+matching `base/` measurement into `artifacts/rust-metrics` before `ci` runs.
+Each collection still uses fresh workspace profiles, a fixed Git revision and
+source hashes. Collection failures cannot reuse a prior candidate report.
+Raw LLVM JSON, LCOV, AST spans, source hashes, compiler version, per-function
+results and logs are uploaded in the `rust-metrics` artifact for 14 days. The
+job summary lists line/branch totals and the worst 30 CRAP values. Base and
+candidate measurements remain separate.
 
 The integration test creates a disposable real Cargo/Git workspace, runs the
 pinned compiler and coverage producer, and checks full coverage of a small

@@ -513,6 +513,83 @@ class MetricsIntegration(unittest.TestCase):
             print(json.dumps({"fixture_base": before["totals"], "fixture_candidate": after["totals"],
                               "expected_rejections": failures}, indent=2))
 
+    def test_ci_reuses_a_matching_cached_base_without_measuring_it_again(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            output, target = root / "out", root / "target"
+            base_sha = "a" * 40
+            cached = {
+                "schema": 1, "basis": "production-function executable lines; unknown coverage pessimistic",
+                "scope": {"excluded_files": metrics.EXCLUDES, "test": False, "capture_feature": False},
+                "pins": metrics.PINS, "host": "Linux/x86_64", "compiler": "rustc pinned",
+                "commit": base_sha, "test_run": {"status": "passed", "tolerated": False},
+                "totals": {"lines": {"count": 1, "hit": 1, "percent": 100.0},
+                           "branches": {"count": 1, "hit": 1, "percent": 100.0},
+                           "functions": 1, "unmapped_functions": 0},
+                "entries": [{"id": "crates/fixture/src/lib.rs|branch|0", "file": "crates/fixture/src/lib.rs",
+                             "function": "branch", "line": 1, "end_line": 1, "complexity": 1,
+                             "line_coverage": 100.0, "lines": 1, "lines_hit": 1, "branches": 1,
+                             "branches_hit": 1, "crap": 1.0}],
+            }
+            (output / "base").mkdir(parents=True)
+            (output / "base" / "metrics.json").write_text(json.dumps(cached))
+            measured = []
+
+            def collect(source_root, destination, cargo_target, **options):
+                measured.append(destination.name)
+                destination.mkdir()
+                report = copy.deepcopy(cached)
+                report["commit"] = "b" * 40
+                return report
+
+            with patch.object(metrics, "collect", side_effect=collect), \
+                    patch.object(metrics, "host_id", return_value="Linux/x86_64"), \
+                    patch.object(metrics, "compiler_id", return_value="rustc pinned"), \
+                    patch.object(metrics, "run") as run:
+                metrics.ci(root, output, target, base_sha)
+            self.assertEqual(measured, ["candidate"])
+            run.assert_not_called()
+            gate = json.loads((output / "gate.json").read_text())
+            self.assertEqual(gate["base"], base_sha)
+            self.assertEqual(gate["candidate"], "b" * 40)
+            self.assertEqual(gate["failures"], [])
+
+    def test_ci_remeasures_when_cached_base_does_not_match_the_commit_or_compiler(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            output, target = root / "out", root / "target"
+            retained = root / "retained"
+            retained.mkdir()
+            (output / "base").mkdir(parents=True)
+            (output / "base" / "metrics.json").write_text(json.dumps({
+                "schema": 1, "commit": "c" * 40, "pins": metrics.PINS, "host": "Linux/x86_64",
+                "compiler": "stale", "test_run": {"status": "passed"},
+                "basis": "production-function executable lines; unknown coverage pessimistic",
+                "scope": {"excluded_files": metrics.EXCLUDES, "test": False, "capture_feature": False},
+                "totals": {"lines": {"count": 1, "hit": 1, "percent": 100.0},
+                           "branches": {"count": 1, "hit": 1, "percent": 100.0},
+                           "functions": 1, "unmapped_functions": 0},
+                "entries": [{"id": "crates/fixture/src/lib.rs|branch|0", "file": "crates/fixture/src/lib.rs",
+                             "function": "branch", "line": 1, "end_line": 1, "complexity": 1,
+                             "line_coverage": 100.0, "lines": 1, "lines_hit": 1, "branches": 1,
+                             "branches_hit": 1, "crap": 1.0}],
+            }))
+            measured = []
+
+            def collect(source_root, destination, cargo_target, **options):
+                measured.append(destination.name)
+                destination.mkdir()
+                return {"commit": destination.name, "test_run": {"status": "passed"}}
+
+            with patch.object(metrics, "collect", side_effect=collect), \
+                    patch.object(metrics, "compare", return_value=[]), \
+                    patch.object(metrics, "host_id", return_value="Linux/x86_64"), \
+                    patch.object(metrics, "compiler_id", return_value="rustc pinned"), \
+                    patch.object(metrics, "run"), \
+                    patch.object(metrics.tempfile, "mkdtemp", return_value=str(retained)):
+                metrics.ci(root, output, target, "a" * 40)
+            self.assertEqual(measured, ["base", "candidate"])
+
     def test_cleanup_cannot_replace_a_measurement_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             primary = ValueError("original measurement failure")

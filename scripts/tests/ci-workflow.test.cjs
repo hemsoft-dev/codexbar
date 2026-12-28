@@ -5,6 +5,7 @@ const test = require('node:test');
 const yaml = require('js-yaml');
 
 const workflow = yaml.load(fs.readFileSync(path.join(__dirname, '../../.github/workflows/ci.yml'), 'utf8'));
+const packageWorkflow = yaml.load(fs.readFileSync(path.join(__dirname, '../../.github/workflows/package.yml'), 'utf8'));
 const build = workflow.jobs.build;
 
 test('CI triggers and Rust/security check names stay unconditional', () => {
@@ -90,6 +91,52 @@ test('the Linux rust job renders and uploads the account dialog captures', () =>
   assert.match(upload.uses, /^actions\/upload-artifact@/);
   assert.equal(upload.with['if-no-files-found'], 'error');
   assert.deepEqual(upload.with.path.trim().split('\n'), frames.map(frame => `artifacts/captures/${frame}.png`));
+});
+
+test('security-scan restores a pinned cargo-audit binary before compiling it', () => {
+  const steps = workflow.jobs['security-scan'].steps;
+  const cache = steps.find(step => step.name === 'Cache cargo-audit');
+  const install = steps.find(step => step.name === 'Install Rust advisory scanner');
+  assert.ok(cache && install);
+  assert.ok(steps.indexOf(cache) < steps.indexOf(install));
+  assert.match(cache.uses, /^actions\/cache@[0-9a-f]{40}$/);
+  assert.equal(cache.with.path, '~/.cargo/bin/cargo-audit.exe');
+  assert.equal(cache.with.key, "cargo-audit-${{ runner.os }}-${{ hashFiles('scripts/rust-audit-version.txt') }}");
+  assert.equal(install.if, "steps.cargo-audit-cache.outputs.cache-hit != 'true'");
+  assert.match(install.run, /cargo install cargo-audit --version \$version --locked --no-default-features/);
+});
+
+test('rust-metrics caches Cargo builds and reusable base measurements', () => {
+  const job = workflow.jobs['rust-metrics'];
+  const steps = job.steps;
+  assert.equal(job.env.METRICS_BASE, '${{ github.event.pull_request.base.sha || github.event.before }}');
+  const install = steps.find(step => step.name === 'Install pinned Rust metrics tools');
+  const cargoCache = steps.find(step => step.name === 'Cache Cargo');
+  const restore = steps.find(step => step.name === 'Restore base metrics');
+  const measure = steps.find(step => step.name === 'Measure base and candidate, then gate regressions');
+  const save = steps.find(step => step.name === 'Save base metrics');
+  assert.ok(install && cargoCache && restore && measure && save);
+  assert.ok(steps.indexOf(install) < steps.indexOf(cargoCache));
+  assert.ok(steps.indexOf(cargoCache) < steps.indexOf(restore) && steps.indexOf(restore) < steps.indexOf(measure));
+  assert.ok(steps.indexOf(measure) < steps.indexOf(save));
+  assert.match(cargoCache.uses, /^Swatinem\/rust-cache@[0-9a-f]{40}$/);
+  assert.match(restore.uses, /^actions\/cache\/restore@[0-9a-f]{40}$/);
+  assert.match(save.uses, /^actions\/cache\/save@[0-9a-f]{40}$/);
+  const key = "rust-metrics-base-${{ env.METRICS_BASE }}-${{ hashFiles('scripts/rust-metrics.py', 'scripts/rust-metrics-tools.json', 'crates/codexbar-metrics/**', 'Cargo.lock') }}";
+  assert.equal(restore.with.path, 'artifacts/rust-metrics/base');
+  assert.equal(restore.with.key, key);
+  assert.equal(save.with.path, restore.with.path);
+  assert.equal(save.with.key, key);
+  assert.equal(measure.run, 'python3 scripts/rust-metrics.py ci --base "$METRICS_BASE" --target "$GITHUB_WORKSPACE/target"');
+  assert.match(save.if, /cache-hit != 'true'/);
+});
+
+test('package checkouts keep history only where the commit-count version needs it', () => {
+  const checkout = job => job.steps.find(step => typeof step.uses === 'string' && step.uses.startsWith('actions/checkout@'));
+  assert.equal(checkout(packageWorkflow.jobs.msix).with, undefined);
+  for (const name of ['macos-app', 'linux-deb']) {
+    assert.equal(checkout(packageWorkflow.jobs[name]).with['fetch-depth'], 0, name);
+  }
 });
 
 // Every action is pinned to a reviewed commit, with the release it came from in a trailing comment (#301).
